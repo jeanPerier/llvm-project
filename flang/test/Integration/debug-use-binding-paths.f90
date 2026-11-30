@@ -39,6 +39,16 @@ subroutine ambiguous_renames()
   use left_m, only: problem => x
   use provider, only: problem => other
 end subroutine
+subroutine nested_ambiguous()
+  integer :: problem
+  problem = 86
+  block
+    use left_m, problem => x
+    use provider, problem => other
+    print *, 81
+  end block
+  print *, problem
+end subroutine
 subroutine ambiguous()
   use both
 end subroutine
@@ -110,7 +120,13 @@ end subroutine
 
 ! Neither definition of an ambiguous alias can become a unique local view.
 ! CHECK-DAG: ![[EA:[0-9]+]] = distinct !DISubprogram(name: "ambiguous_renames", {{.*}}retainedNodes: ![[EAN:[0-9]+]]
-! CHECK-DAG: ![[EAN]] = !{![[EAL:[0-9]+]], ![[EAR:[0-9]+]]}
+! CHECK-DAG: ![[EAN]] = !{![[EAL:[0-9]+]], ![[EAR:[0-9]+]], ![[MARK:[0-9]+]]}
 ! CHECK-DAG: ![[EAL]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "problem", scope: ![[EA]], entity: ![[L]],
 ! CHECK-DAG: ![[EAR]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "problem", scope: ![[EA]], entity: ![[PO:[0-9]+]],
 ! CHECK-DAG: ![[PO]] = distinct !DIGlobalVariable(name: "other", linkageName: "_QMproviderEother",
+! CHECK-DAG: ![[MARK]] = !DILocalVariable(name: "problem", scope: ![[EA]], {{.*}}type: ![[AMBTYPE:[0-9]+]], flags: DIFlagArtificial)
+! CHECK-DAG: ![[AMBTYPE]] = !DIBasicType(tag: DW_TAG_unspecified_type, name: "ambiguous USE association")
+! CHECK-DAG: ![[HOST:[0-9]+]] = distinct !DISubprogram(name: "nested_ambiguous",
+! CHECK-DAG: ![[BLOCK:[0-9]+]] = distinct !DILexicalBlock(scope: ![[HOST]],
+! CHECK-DAG: !DILocalVariable(name: "problem", scope: ![[BLOCK]], {{.*}}type: ![[AMBTYPE]], flags: DIFlagArtificial)
+! CHECK-DAG: !DILocalVariable(name: "problem", scope: ![[HOST]],

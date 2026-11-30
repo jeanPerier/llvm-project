@@ -28,6 +28,7 @@ module {
     %2 = fircg.ext_declare %1 uniq_name("_QFsB1En") : (!fir.ref<i32>) -> !fir.ref<i32> loc(#loc_b1_n)
     %3 = fir.address_of(@_QMm2Ea) : !fir.ref<i32> loc(#loc_b1_stmt)
     %4 = fir.load %3 : !fir.ref<i32> loc(#loc_b1_stmt)
+    fir.declare_value %4 uniq_name("_QFsB1Epromoted") : i32 loc(#loc_b1_stmt)
     fir.store %4 to %2 : !fir.ref<i32> loc(#loc_b1_stmt)
     %5 = fir.load %2 : !fir.ref<i32> loc(#loc_b2_stmt)
     fir.store %5 to %2 : !fir.ref<i32> loc(#loc_b2_stmt)
@@ -50,13 +51,12 @@ module {
 #loc_b2_stmt = loc(fused<#b2>["t.f90":10:7])
 #loc_end = loc("t.f90":13:1)
 
-// The lexical blocks are built on the recursive self reference of the
-// subprogram so that the imports, the variables and the code use the same
-// blocks.
+// Imports under the recursive self and references from standalone IR
+// identify the same lexical blocks.
 // CHECK-DAG: #[[M1:.*]] = #llvm.di_module<{{.*}}name = "m1"{{.*}}>
 // CHECK-DAG: #[[SELF:.*]] = #llvm.di_subprogram<recId = distinct{{\[}}[[REC:[0-9]+]]{{\]}}<>, isRecSelf = true{{.*}}>
-// CHECK-DAG: #[[LB1:.*]] = #llvm.di_lexical_block<scope = #[[SELF]], file = #{{.*}}, line = 4, column = 3>
-// CHECK-DAG: #[[LB2:.*]] = #llvm.di_lexical_block<scope = #[[LB1]], file = #{{.*}}, line = 8, column = 5>
+// CHECK-DAG: #[[LB1:.*]] = #llvm.di_lexical_block<scope = #[[SELF]], file = #{{.*}}, line = 4, column = 3, id = [[ID1:distinct.*<>]]>
+// CHECK-DAG: #[[LB2:.*]] = #llvm.di_lexical_block<scope = #[[LB1]], file = #{{.*}}, line = 8, column = 5, id = [[ID2:distinct.*<>]]>
 // CHECK-DAG: #[[A:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "a", linkageName = "_QMm2Ea"{{.*}}>
 // CHECK-DAG: #llvm.di_global_variable<scope = #{{.*}}, name = "b", linkageName = "[[B_LINK:_QMm2Eb]]", file = #{{.*}}, line = 2, type = #[[B_TYPE:[a-zA-Z0-9_]+]]>
 // CHECK-DAG: #[[V:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "v", linkageName = "_QMm1Ev"{{.*}}>
@@ -72,10 +72,13 @@ module {
 // CHECK-DAG: #[[IMP_V:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB2]], entity = #[[V]], file = #{{.*}}, line = 9>
 // CHECK-DAG: #[[SP:.*]] = #llvm.di_subprogram<recId = distinct{{\[}}[[REC]]{{\]}}<>, {{.*}}name = "s"{{.*}}retainedNodes = [#[[IMP_S]], #[[IMP_A]], #[[IMP_C]], #[[IMP_M1]], #[[IMP_V]]]>
 // CHECK-DAG: #llvm.di_local_variable<scope = #[[SP]], name = "n", {{.*}}line = 3{{.*}}>
-// CHECK-DAG: #llvm.di_local_variable<scope = #[[LB1]], name = "n", {{.*}}line = 6{{.*}}>
+// CHECK-DAG: #[[FULL1:.*]] = #llvm.di_lexical_block<scope = #[[SP]], file = #{{.*}}, line = 4, column = 3, id = [[ID1]]>
+// CHECK-DAG: #[[FULL2:.*]] = #llvm.di_lexical_block<scope = #[[FULL1]], file = #{{.*}}, line = 8, column = 5, id = [[ID2]]>
+// CHECK-DAG: #llvm.di_local_variable<scope = #[[FULL1]], name = "n", {{.*}}line = 6{{.*}}>
+// CHECK-DAG: #llvm.di_local_variable<scope = #[[FULL1]], name = "promoted",
 // CHECK-DAG: #[[L10:.*]] = loc("t.f90":10:7)
 // CHECK-DAG: #[[L10_B2:.*]] = loc(fused<#{{.*}}>[#[[L10]]])
-// CHECK-DAG: loc(fused<#[[LB2]]>[#[[L10_B2]]])
+// CHECK-DAG: loc(fused<#[[FULL2]]>[#[[L10_B2]]])
 
 // -----
 
@@ -107,4 +110,4 @@ module {
 
 // CHECK-NOT: isRecSelf = true
 // CHECK: #[[SP2:.*]] = #llvm.di_subprogram<id = distinct{{.*}}name = "empty_imports"{{.*}}>
-// CHECK: #llvm.di_lexical_block<scope = #[[SP2]], file = #{{.*}}, line = 5, column = 3>
+// CHECK: #llvm.di_lexical_block<scope = #[[SP2]], file = #{{.*}}, line = 5, column = 3,

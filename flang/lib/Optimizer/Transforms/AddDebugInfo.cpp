@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMModuleOps.h"
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/Pass.h"
@@ -70,6 +71,20 @@ public:
   void runOnOperation() override;
 
 private:
+  // An inliner may erase the original FuncOp. Its source scopes still occur
+  // on the callee side of CallSiteLocs, including in nested inline frames.
+  llvm::DenseMap<fir::ScopeAttr, mlir::LLVM::DILocalScopeAttr> inlineScopes;
+  llvm::DenseSet<mlir::StringAttr> reusedRenames;
+  using ScopedVariable =
+      std::pair<fir::GlobalOp, mlir::LLVM::DIGlobalVariableExpressionAttr>;
+  llvm::DenseMap<mlir::DistinctAttr, llvm::SmallVector<ScopedVariable>>
+      pendingScopedVariables;
+  void attachScopedVariables(mlir::DistinctAttr recId,
+                             mlir::LLVM::DISubprogramAttr subprogram);
+  void prepareInlineScopes(mlir::ModuleOp module, mlir::LLVM::DIFileAttr file,
+                           mlir::LLVM::DICompileUnitAttr cu,
+                           fir::DebugTypeGenerator &typeGen);
+  void annotateInlineLocations(mlir::func::FuncOp func);
   llvm::StringMap<mlir::LLVM::DIModuleAttr> moduleMap;
   llvm::StringMap<mlir::LLVM::DICommonBlockAttr> commonBlockMap;
   /// Whether this module is being compiled for an OpenMP target device.
@@ -130,10 +145,13 @@ private:
     /// Imported declarations, by entity and local name.
     llvm::DenseSet<std::pair<mlir::Attribute, mlir::Attribute>> declarations;
   };
-  void describeExternalAliases(fir::ScopeAttr source,
+  void describeRenamedBindings(fir::ScopeAttr source,
                                mlir::LLVM::DIScopeAttr scope,
                                ImportList &imports,
                                const ModuleBindings *visible = nullptr);
+  void describeScopedOnlyBindings(fir::ScopeAttr source,
+                                  mlir::LLVM::DIScopeAttr scope,
+                                  ImportList &imports);
 
   mlir::LLVM::DIModuleAttr createModuleAttr(const std::string &name,
                                             mlir::LLVM::DIFileAttr fileAttr,
@@ -471,6 +489,8 @@ static void InsertFakeUseForDebugVar(mlir::OpBuilder &builder, Op declOp,
   }
 }
 
+static mlir::LLVM::DILocalScopeAttr getInlinedVariableScope(mlir::Location loc);
+
 template <typename Op>
 void AddDebugInfoPass::handleLocalVariable(Op declOp, llvm::StringRef name,
                                            mlir::LLVM::DIFileAttr fileAttr,
@@ -489,7 +509,8 @@ void AddDebugInfoPass::handleLocalVariable(Op declOp, llvm::StringRef name,
 
   // Get the dummy argument position from the explicit attribute.
   unsigned argNo = 0;
-  if (dummyScope && declOp.getDummyScope() == dummyScope) {
+  if (declOp.getDummyScope() && (declOp.getDummyScope() == dummyScope ||
+                                 getInlinedVariableScope(declOp.getLoc()))) {
     if (auto argNoOpt = declOp.getDummyArgNo()) {
       argNo = *argNoOpt;
       if (emitFakeUseForDebugVars) {
@@ -499,6 +520,11 @@ void AddDebugInfoPass::handleLocalVariable(Op declOp, llvm::StringRef name,
       }
     }
   }
+
+  if (argNo)
+    while (auto block =
+               mlir::dyn_cast<mlir::LLVM::DILexicalBlockAttr>(scopeAttr))
+      scopeAttr = block.getScope();
 
   auto tyAttr =
       typeGen.convertType(typeToConvert, fileAttr, scopeAttr, typeGenDeclOp);
@@ -800,6 +826,234 @@ static fir::ScopeAttr getProcedureScope(mlir::func::FuncOp funcOp) {
   return {};
 }
 
+/// Scope of the original instruction in one inline frame. CallSiteLoc keeps
+/// the caller in a separate location.
+static fir::ScopeAttr getFrameSourceScope(mlir::Location loc) {
+  fir::ScopeAttr frame;
+  auto walk = loc->walk([&](mlir::Location part) {
+    fir::ScopeAttr scope;
+    if (auto fused = mlir::dyn_cast<mlir::FusedLocWith<fir::ScopeAttr>>(part))
+      scope = fused.getMetadata();
+    else if (auto call = mlir::dyn_cast<mlir::CallSiteLoc>(part))
+      scope = getFrameSourceScope(call.getCaller());
+    else
+      return mlir::WalkResult::advance();
+    // An operation may combine multiple source locations. Attribute it to a
+    // frame only when the locations agree on the scope.
+    if (scope && frame && scope != frame)
+      return mlir::WalkResult::interrupt();
+    if (scope)
+      frame = scope;
+    return mlir::WalkResult::skip();
+  });
+  return walk.wasInterrupted() ? fir::ScopeAttr{} : frame;
+}
+
+/// An inlined declaration belongs to the same frame as its debug intrinsic.
+/// Ignore frames whose callee has no source scope, as LLVM translation does.
+static mlir::LLVM::DILocalScopeAttr
+getInlinedVariableScope(mlir::Location loc) {
+  while (auto call = loc->findInstanceOf<mlir::CallSiteLoc>()) {
+    if (auto fused =
+            call.getCallee()
+                ->findInstanceOf<
+                    mlir::FusedLocWith<mlir::LLVM::DILocalScopeAttr>>())
+      return fused.getMetadata();
+    loc = call.getCaller();
+  }
+  return {};
+}
+
+static mlir::LLVM::DISubroutineTypeAttr
+getSubroutineType(mlir::func::FuncOp func, fir::DebugTypeGenerator &typeGen,
+                  mlir::LLVM::DIFileAttr file, mlir::LLVM::DICompileUnitAttr cu,
+                  bool emitTypes) {
+  llvm::SmallVector<mlir::LLVM::DITypeAttr> types;
+  auto *context = file.getContext();
+  if (func && emitTypes) {
+    for (auto result : func.getResultTypes())
+      types.push_back(typeGen.convertType(result, file, cu, nullptr));
+    if (types.empty())
+      types.push_back(mlir::LLVM::DINullTypeAttr::get(context));
+    for (auto arg : func.getArgumentTypes())
+      types.push_back(
+          typeGen.convertType(fir::unwrapRefType(arg), file, cu, nullptr));
+  }
+  unsigned cc = func && func.getName() == fir::NameUniquer::doProgramEntry()
+                    ? llvm::dwarf::DW_CC_program
+                    : llvm::dwarf::DW_CC_normal;
+  return mlir::LLVM::DISubroutineTypeAttr::get(context, cc, types);
+}
+
+void AddDebugInfoPass::prepareInlineScopes(mlir::ModuleOp module,
+                                           mlir::LLVM::DIFileAttr file,
+                                           mlir::LLVM::DICompileUnitAttr cu,
+                                           fir::DebugTypeGenerator &typeGen) {
+  // Collect all surviving constructs before building the immutable retained
+  // import list for each abstract subprogram. Visit lexical parents first.
+  llvm::MapVector<fir::ScopeAttr, llvm::SmallVector<fir::ScopeAttr>> procedures;
+  llvm::DenseSet<fir::ScopeAttr> seen;
+  auto record = [&](auto &record, fir::ScopeAttr scope) -> void {
+    if (!scope || scope.isModule() || !seen.insert(scope).second)
+      return;
+    record(record, scope.getParent());
+    if (scope.isProcedure()) {
+      procedures[scope];
+      return;
+    }
+    auto proc = scope.getParent();
+    while (proc && proc.isConstruct())
+      proc = proc.getParent();
+    if (proc && proc.isProcedure())
+      procedures[proc].push_back(scope);
+  };
+  llvm::DenseSet<mlir::Location> locations;
+  llvm::DenseMap<fir::ScopeAttr, mlir::func::FuncOp> definitions;
+  // GDB can also conflate equally named imports in separate procedures even
+  // when both procedures have an out-of-line body.
+  using SourceObject = std::pair<mlir::StringAttr, mlir::StringAttr>;
+  struct Rename {
+    fir::ScopeAttr procedure;
+    SourceObject object;
+    bool multipleProcedures = false;
+    bool multipleObjects = false;
+  };
+  llvm::DenseMap<mlir::StringAttr, Rename> firstRename;
+  llvm::DenseSet<fir::ScopeAttr> visitedBindings;
+  auto recordRenames = [&](fir::ScopeAttr scope) {
+    if (debugLevel != mlir::LLVM::DIEmissionKind::Full || scope.isModule() ||
+        !visitedBindings.insert(scope).second)
+      return;
+    auto proc = scope;
+    while (proc && proc.isConstruct())
+      proc = proc.getParent();
+    for (fir::UseAttr use : scope.getUses())
+      for (fir::UseEntityAttr entity : use.getEntities()) {
+        if (!use.getOnly() || !entity.getName())
+          continue;
+        auto name = entity.getLocalName();
+        SourceObject object{use.getEntityModule(entity),
+                            use.getEntityName(entity)};
+        auto [it, inserted] =
+            firstRename.try_emplace(name, Rename{proc, object});
+        auto &seen = it->second;
+        seen.multipleProcedures |= seen.procedure != proc;
+        seen.multipleObjects |= seen.object != object;
+        if (seen.multipleProcedures && seen.multipleObjects)
+          reusedRenames.insert(name);
+      }
+  };
+  module.walk([&](mlir::Operation *op) {
+    if (auto func = mlir::dyn_cast<mlir::func::FuncOp>(op))
+      if (auto source = getProcedureScope(func))
+        definitions.try_emplace(source, func);
+    if (locations.contains(op->getLoc()))
+      return;
+    op->getLoc()->walk([&](mlir::Location loc) {
+      if (!locations.insert(loc).second)
+        return mlir::WalkResult::skip();
+      if (auto call = mlir::dyn_cast<mlir::CallSiteLoc>(loc))
+        record(record, getFrameSourceScope(call.getCallee()));
+      if (auto fused = mlir::dyn_cast<mlir::FusedLocWith<fir::ScopeAttr>>(loc))
+        recordRenames(fused.getMetadata());
+      return mlir::WalkResult::advance();
+    });
+  });
+
+  auto *context = &getContext();
+  auto distinct = [&] {
+    return mlir::DistinctAttr::create(mlir::UnitAttr::get(context));
+  };
+  for (const auto &[proc, constructs] : procedures) {
+    auto procFile = fir::getFileAttrFromLoc(proc.getLoc(), file);
+    unsigned line = fir::getLineFromLoc(proc.getLoc());
+    mlir::LLVM::DIScopeAttr parent = procFile;
+    if (auto host = proc.getParent())
+      parent = host.isModule()
+                   ? mlir::LLVM::DIScopeAttr(getOrCreateModuleAttr(
+                         host.getDebugModuleName(), file, cu))
+                   : mlir::LLVM::DIScopeAttr(inlineScopes.lookup(host));
+    auto recId = distinct();
+    auto self = mlir::cast<mlir::LLVM::DISubprogramAttr>(
+        mlir::LLVM::DISubprogramAttr::getRecSelf(recId));
+    llvm::SmallVector<mlir::Attribute> retained;
+    llvm::SmallVector<mlir::DistinctAttr> blockIds;
+    auto addImports = [&](fir::ScopeAttr source,
+                          mlir::LLVM::DILocalScopeAttr scope) {
+      if (debugLevel != mlir::LLVM::DIEmissionKind::Full)
+        return;
+      ImportList imports;
+      bool nested = source.isConstruct() ||
+                    (source.getParent() && source.getParent().isProcedure());
+      addUseImports(source, scope, nested, imports, file, cu);
+      llvm::append_range(retained, imports.nodes);
+    };
+    auto makeBlock = [&](fir::ScopeAttr source, mlir::DistinctAttr id) {
+      mlir::Location loc = source.getLoc();
+      auto pos = loc->findInstanceOf<mlir::FileLineColLoc>();
+      return mlir::LLVM::DILexicalBlockAttr::get(
+          context, inlineScopes.lookup(source.getParent()),
+          fir::getFileAttrFromLoc(loc, file), pos ? pos.getLine() : 0,
+          pos ? pos.getColumn() : 0, id);
+    };
+    inlineScopes[proc] = self;
+    addImports(proc, self);
+    for (fir::ScopeAttr block : constructs) {
+      auto scope = makeBlock(block, blockIds.emplace_back(distinct()));
+      inlineScopes[block] = scope;
+      addImports(block, scope);
+    }
+    // FIR may no longer have a function type for a deleted callee. Its
+    // Fortran identity, declaration position and visibility survive in FIR.
+    auto definition = definitions.lookup(proc);
+    auto type =
+        getSubroutineType(definition, typeGen, file, cu,
+                          debugLevel == mlir::LLVM::DIEmissionKind::Full);
+    auto flags = mlir::LLVM::DISubprogramFlags::Definition;
+    if (isOptimized)
+      flags = flags | mlir::LLVM::DISubprogramFlags::Optimized;
+    inlineScopes[proc] = mlir::LLVM::DISubprogramAttr::get(
+        context, retained.empty() ? mlir::DistinctAttr{} : recId, false,
+        distinct(), cu, parent, proc.getName(),
+        definition ? definition.getSymNameAttr() : mlir::StringAttr{}, procFile,
+        line, line, flags, type, retained, {});
+    attachScopedVariables(
+        recId, mlir::cast<mlir::LLVM::DISubprogramAttr>(inlineScopes[proc]));
+    // Outside retainedNodes the complete subprogram must be reachable, even
+    // if translation encounters an inlined variable before its instructions.
+    for (auto [block, id] : llvm::zip_equal(constructs, blockIds))
+      inlineScopes[block] = makeBlock(block, id);
+  }
+}
+
+void AddDebugInfoPass::annotateInlineLocations(mlir::func::FuncOp func) {
+  if (inlineScopes.empty())
+    return;
+  mlir::AttrTypeReplacer replacer;
+  // A scope attribute may itself contain source locations. Only rewrite the
+  // locations along executable call chains.
+  replacer.addReplacement(
+      [](mlir::Attribute attr)
+          -> std::optional<std::pair<mlir::Attribute, mlir::WalkResult>> {
+        if (!mlir::isa<mlir::LocationAttr>(attr))
+          return std::make_pair(attr, mlir::WalkResult::skip());
+        return std::nullopt;
+      });
+  replacer.addReplacement([&](mlir::CallSiteLoc call) {
+    auto callee =
+        mlir::cast<mlir::LocationAttr>(replacer.replace(call.getCallee()));
+    auto caller =
+        mlir::cast<mlir::LocationAttr>(replacer.replace(call.getCaller()));
+    if (auto scope = inlineScopes.lookup(getFrameSourceScope(call.getCallee())))
+      callee = mlir::FusedLoc::get(&getContext(), {callee}, scope);
+    return std::make_pair(mlir::CallSiteLoc::get(callee, caller),
+                          mlir::WalkResult::skip());
+  });
+  func.getBody().walk([&](mlir::Operation *op) {
+    op->setLoc(mlir::cast<mlir::LocationAttr>(replacer.replace(op->getLoc())));
+  });
+}
+
 /// Return the name of a declared entity, ignoring the BLOCK construct that
 /// declares it, so that a name declared again in a BLOCK can be recognized.
 static std::string getNameInProcedure(llvm::StringRef uniqName) {
@@ -821,11 +1075,47 @@ public:
 
   bool empty() const { return lexicalScopes.empty() && scopedRegions.empty(); }
 
+  void collectDeclarations(mlir::Operation *root) {
+    llvm::StringMap<llvm::SmallVector<mlir::Operation *>> byName;
+    root->walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation *op) {
+      if (op != root && mlir::isa<mlir::omp::OutlineableOpenMPOpInterface>(op))
+        return mlir::WalkResult::skip();
+      llvm::StringRef name;
+      if (auto decl = mlir::dyn_cast<fir::cg::XDeclareOp>(op))
+        name = decl.getUniqName();
+      else if (auto decl = mlir::dyn_cast<fir::DeclareValueOp>(op))
+        name = decl.getUniqName();
+      else
+        return mlir::WalkResult::advance();
+      byName[getNameInProcedure(name)].push_back(op);
+      return mlir::WalkResult::advance();
+    });
+    // A region that redeclares a name in the same Fortran scope (e.g. a
+    // private SIMD induction variable) needs its own lexical block.
+    for (auto &[_, decls] : byName)
+      for (mlir::Operation *decl : decls) {
+        if (isTargetEntryDeclaration(*decl))
+          continue;
+        auto scope = getLexicalScope(decl->getLoc());
+        if (decls.size() > 1 && decl->getParentOp() != root &&
+            getLexicalScope(decl->getParentOp()->getLoc()) == scope)
+          scopedRegions.insert(decl->getParentRegion());
+        else if (scope)
+          lexicalScopes.insert(scope);
+      }
+  }
+
   void run(mlir::Region &region, mlir::LLVM::DISubprogramAttr spAttr,
            fir::ScopeAttr enclosingScope = {}) {
-    subprogram = spAttr;
-    visitRegion(region, getLexicalBlock(enclosingScope, {}, spAttr),
-                enclosingScope);
+    if (!prepared)
+      visitRegion(region, getLexicalBlock(enclosingScope, {}, spAttr),
+                  enclosingScope);
+    for (auto [op, block] : operationBlocks) {
+      if (hasDebugScope(op->getLoc()))
+        continue;
+      auto scope = prepared ? completeBlock(block, spAttr) : block;
+      op->setLoc(builder.getFusedLoc({op->getLoc()}, scope));
+    }
   }
 
   /// A target region has its own subprogram. Its position is visible in its
@@ -849,24 +1139,19 @@ public:
     return scopes;
   }
 
-  mlir::LLVM::DIScopeAttr
-  getCandidateImportBlock(fir::ScopeAttr scope,
-                          mlir::LLVM::DISubprogramAttr self) {
-    bool inserted = lexicalScopes.insert(scope).second;
-    mlir::LLVM::DIScopeAttr block = getLexicalBlock(scope, {}, self);
-    if (inserted)
-      lexicalScopes.erase(scope);
-    return block;
-  }
-
-  void markImportScope(fir::ScopeAttr scope) {
-    lexicalScopes.insert(scope);
-    // An enclosing block with declarations may also need to refer to
-    // the recursive subprogram when it contains a block with imports.
-    for (fir::ScopeAttr ancestor = scope; ancestor && ancestor.isConstruct();
-         ancestor = ancestor.getParent())
-      if (!importScopes.insert(ancestor).second)
-        break;
+  // Lay out import blocks and instruction scopes in the same traversal. A
+  // BLOCK can nest inside a synthetic scope for an OpenMP private variable.
+  auto prepareImports(mlir::Region &region,
+                      llvm::ArrayRef<fir::ScopeAttr> importScopes,
+                      mlir::LLVM::DISubprogramAttr self,
+                      fir::ScopeAttr enclosingScope) {
+    if (importScopes.empty())
+      return importBlocks.getArrayRef();
+    prepared = true;
+    lexicalScopes.insert(importScopes.begin(), importScopes.end());
+    visitRegion(region, getLexicalBlock(enclosingScope, {}, self),
+                enclosingScope);
+    return importBlocks.getArrayRef();
   }
 
   /// Return the scope of the operations in \p lexicalScope, given that those
@@ -880,12 +1165,6 @@ public:
         getLexicalBlock(lexicalScope.getParent(), outer, scope);
     if (!lexicalScopes.contains(lexicalScope))
       return parent;
-    // The lexical blocks that hold imported entities are referred to by the
-    // subprogram, which is not complete yet, so they are scoped at its self
-    // reference. The translation to LLVM IR reaches them first through the
-    // subprogram, and gives the operations in them the same lexical block.
-    if (parent == subprogram && importScopes.contains(lexicalScope))
-      parent = subprogramSelf;
     mlir::Location loc = lexicalScope.getLoc();
     // Repeated inclusions of a BLOCK have the same base position. Keep its
     // enclosing inclusion sites so the two blocks remain distinguishable.
@@ -899,25 +1178,57 @@ public:
           if (kinds[i - 1].getValue() == fir::LocationKind::Inclusion)
             if (auto site =
                     mlir::dyn_cast<mlir::FileLineColLoc>(locations[i - 1]))
-              parent = mlir::LLVM::DILexicalBlockAttr::get(
-                  builder.getContext(), parent,
-                  fir::getFileAttrFromLoc(site, fileAttr), site.getLine(),
-                  site.getColumn());
+              parent = getBlock(parent, fir::getFileAttrFromLoc(site, fileAttr),
+                                site.getLine(), site.getColumn());
     }
     auto fileLoc = loc->findInstanceOf<mlir::FileLineColLoc>();
-    return mlir::LLVM::DILexicalBlockAttr::get(
-        builder.getContext(), parent, fir::getFileAttrFromLoc(loc, fileAttr),
-        fileLoc ? fileLoc.getLine() : 0, fileLoc ? fileLoc.getColumn() : 0);
+    auto block =
+        getBlock(parent, fir::getFileAttrFromLoc(loc, fileAttr),
+                 fileLoc ? fileLoc.getLine() : 0,
+                 fileLoc ? fileLoc.getColumn() : 0, lexicalScope.getId());
+    if (prepared && !lexicalScope.getUses().empty())
+      importBlocks.insert({lexicalScope, block});
+    return block;
   }
 
   llvm::DenseSet<fir::ScopeAttr> lexicalScopes;
   llvm::SmallPtrSet<mlir::Region *, 4> scopedRegions;
-  /// The lexical scopes that hold imported entities, and their ancestors.
-  llvm::DenseSet<fir::ScopeAttr> importScopes;
-  /// The self reference of the subprogram, when it has imported entities.
-  mlir::LLVM::DISubprogramAttr subprogramSelf;
-
 private:
+  mlir::LLVM::DILexicalBlockAttr getBlock(mlir::LLVM::DIScopeAttr parent,
+                                          mlir::LLVM::DIFileAttr file,
+                                          unsigned line, unsigned column,
+                                          mlir::DistinctAttr sourceId = {}) {
+    auto block = mlir::LLVM::DILexicalBlockAttr::get(
+        builder.getContext(), parent, file, line, column, sourceId);
+    if (!prepared && !sourceId)
+      return block;
+    auto &identified = identifiedBlocks[block];
+    if (!identified)
+      identified = mlir::LLVM::DILexicalBlockAttr::get(
+          builder.getContext(), parent, file, line, column,
+          mlir::DistinctAttr::create(builder.getUnitAttr()));
+    return identified;
+  }
+
+  // Only retained nodes can refer to the subprogram's recursive self. Use
+  // its completed definition in the copy attached to code or static storage,
+  // which can survive filtering of the function or be translated before it.
+  mlir::LLVM::DILexicalBlockAttr
+  completeBlock(mlir::LLVM::DILexicalBlockAttr block,
+                mlir::LLVM::DISubprogramAttr subprogram) {
+    if (auto complete = completeBlocks.lookup(block))
+      return complete;
+    mlir::LLVM::DIScopeAttr parent = subprogram;
+    if (auto outer =
+            mlir::dyn_cast<mlir::LLVM::DILexicalBlockAttr>(block.getScope()))
+      parent = completeBlock(outer, subprogram);
+    auto complete = mlir::LLVM::DILexicalBlockAttr::get(
+        builder.getContext(), parent, block.getFile(), block.getLine(),
+        block.getColumn(), block.getId());
+    completeBlocks.insert({block, complete});
+    return complete;
+  }
+
   // Keep the declarations of target entry arguments at subprogram scope.
   // Their prologue precedes the instructions in the source BLOCK, so LLVM
   // at -O0 would lose their locations in the BLOCK.
@@ -938,8 +1249,7 @@ private:
       return;
     if (scopedRegions.contains(&region)) {
       auto [line, column] = getPosition(region.front());
-      scope = mlir::LLVM::DILexicalBlockAttr::get(builder.getContext(), scope,
-                                                  fileAttr, line, column);
+      scope = getBlock(scope, fileAttr, line, column);
     }
     for (mlir::Operation &op : region.getOps()) {
       fir::ScopeAttr opLexicalScope = getLexicalScope(op.getLoc());
@@ -948,9 +1258,9 @@ private:
       mlir::LLVM::DIScopeAttr opScope =
           getLexicalBlock(opLexicalScope, lexicalScope, scope);
       // A target region carries the subprogram that describes it.
-      if (llvm::isa<mlir::LLVM::DILexicalBlockAttr>(opScope) &&
-          !hasDebugScope(op.getLoc()) && !isTargetEntryDeclaration(op))
-        op.setLoc(builder.getFusedLoc({op.getLoc()}, opScope));
+      if (auto block = mlir::dyn_cast<mlir::LLVM::DILexicalBlockAttr>(opScope))
+        if (!isTargetEntryDeclaration(op))
+          operationBlocks.emplace_back(&op, block);
       // The body of an outlined region becomes a separate function.
       if (llvm::isa<mlir::omp::OutlineableOpenMPOpInterface>(op))
         continue;
@@ -964,7 +1274,7 @@ private:
   std::pair<unsigned, unsigned> getPosition(mlir::Block &block) {
     mlir::Operation *posOp = &block.front();
     for (mlir::Operation &op : block) {
-      if (!llvm::isa<fir::cg::XDeclareOp>(op)) {
+      if (!llvm::isa<fir::cg::XDeclareOp, fir::DeclareValueOp>(op)) {
         posOp = &op;
         break;
       }
@@ -976,7 +1286,11 @@ private:
 
   mlir::LLVM::DIFileAttr fileAttr;
   mlir::OpBuilder builder;
-  mlir::LLVM::DISubprogramAttr subprogram;
+  bool prepared = false;
+  using BlockAttr = mlir::LLVM::DILexicalBlockAttr;
+  llvm::DenseMap<BlockAttr, BlockAttr> identifiedBlocks, completeBlocks;
+  llvm::SetVector<std::pair<fir::ScopeAttr, BlockAttr>> importBlocks;
+  llvm::SmallVector<std::pair<mlir::Operation *, BlockAttr>> operationBlocks;
 };
 } // namespace
 
@@ -994,10 +1308,6 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
 
   mlir::MLIRContext *context = &getContext();
   mlir::OpBuilder builder(context);
-  unsigned int CC = (funcOp.getName() == fir::NameUniquer::doProgramEntry())
-                        ? llvm::dwarf::getCallingConvention("DW_CC_program")
-                        : llvm::dwarf::getCallingConvention("DW_CC_normal");
-
   mlir::StringAttr fullName = mlir::StringAttr::get(context, funcOp.getName());
   mlir::Attribute attr = funcOp->getAttr(fir::getInternalFuncNameAttrName());
   mlir::StringAttr funcName =
@@ -1023,26 +1333,8 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
       debugLevel == mlir::LLVM::DIEmissionKind::LineTablesOnly ||
       debugLevel == mlir::LLVM::DIEmissionKind::DebugDirectivesOnly;
 
-  // Dont generate any type at LineTablesOnly and DebugDirectivesOnly level.
-  llvm::SmallVector<mlir::LLVM::DITypeAttr> types;
-  if (!lineTableOrDirectivesOnly) {
-    for (auto resTy : funcOp.getResultTypes()) {
-      auto tyAttr =
-          typeGen.convertType(resTy, fileAttr, cuAttr, /*declOp=*/nullptr);
-      types.push_back(tyAttr);
-    }
-    // If no return type then add a null type as a place holder for that.
-    if (types.empty())
-      types.push_back(mlir::LLVM::DINullTypeAttr::get(context));
-    for (auto inTy : funcOp.getArgumentTypes()) {
-      auto tyAttr = typeGen.convertType(fir::unwrapRefType(inTy), fileAttr,
-                                        cuAttr, /*declOp=*/nullptr);
-      types.push_back(tyAttr);
-    }
-  }
-
-  mlir::LLVM::DISubroutineTypeAttr subTypeAttr =
-      mlir::LLVM::DISubroutineTypeAttr::get(context, CC, types);
+  mlir::LLVM::DISubroutineTypeAttr subTypeAttr = getSubroutineType(
+      funcOp, typeGen, fileAttr, cuAttr, !lineTableOrDirectivesOnly);
   mlir::LLVM::DIFileAttr funcFileAttr = fir::getFileAttrFromLoc(l, fileAttr);
 
   // Only definitions need a distinct identifier and a compilation unit.
@@ -1118,22 +1410,19 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
 
   auto collectImports = [&](mlir::LLVM::DISubprogramAttr self,
                             LexicalBlockBuilder &blocks,
-                            llvm::ArrayRef<fir::ScopeAttr> importScopes) {
+                            llvm::ArrayRef<fir::ScopeAttr> importScopes,
+                            mlir::Region &region,
+                            fir::ScopeAttr enclosingScope = {}) {
     ImportList imports;
     if (procedureScope)
       addUseImports(procedureScope, self, fir::isInternalProcedure(funcOp),
                     imports, fileAttr, cuAttr);
-    blocks.subprogramSelf = self;
-    for (fir::ScopeAttr scope : importScopes) {
-      mlir::LLVM::DIScopeAttr block =
-          blocks.getCandidateImportBlock(scope, self);
+    for (auto [scope, block] :
+         blocks.prepareImports(region, importScopes, self, enclosingScope)) {
       ImportList blockImports;
       addUseImports(scope, block, /*isNestedScope=*/true, blockImports,
                     fileAttr, cuAttr);
-      if (!blockImports.nodes.empty()) {
-        blocks.markImportScope(scope);
-        imports.nodes.append(blockImports.nodes);
-      }
+      imports.nodes.append(blockImports.nodes);
     }
     return std::move(imports.nodes);
   };
@@ -1174,10 +1463,13 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
           types.push_back(tyAttr);
         }
       }
-      CC = llvm::dwarf::getCallingConvention("DW_CC_normal");
+      unsigned CC = llvm::dwarf::DW_CC_normal;
       mlir::LLVM::DISubroutineTypeAttr spTy =
           mlir::LLVM::DISubroutineTypeAttr::get(context, CC, types);
       LexicalBlockBuilder targetBlocks(context, funcFileAttr);
+      if (!lineTableOrDirectivesOnly)
+        targetBlocks.collectDeclarations(targetOp);
+      auto enclosingScope = getLexicalScope(targetOp.getLoc());
       llvm::SetVector<fir::ScopeAttr> targetImportScopes;
       if (!lineTableOrDirectivesOnly && procedureScope)
         targetImportScopes = targetBlocks.collectImportScopes(targetOp);
@@ -1187,6 +1479,8 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
         auto spAttr = mlir::LLVM::DISubprogramAttr::get(
             context, id, compilationUnit, Scope, name, name, funcFileAttr, line,
             line, flags, spTy, /*retainedNodes=*/{}, /*annotations=*/{});
+        if (!targetBlocks.empty())
+          targetBlocks.run(targetOp.getRegion(), spAttr, enclosingScope);
         targetOp->setLoc(builder.getFusedLoc({targetOp.getLoc()}, spAttr));
         return;
       }
@@ -1199,9 +1493,9 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
 
       // Build the visible scope chain anew under this outlined subprogram.
       // Imports in an inner BLOCK can shadow the procedure's imports.
-      auto enclosingScope = getLexicalScope(targetOp.getLoc());
-      auto imports = collectImports(spAttr, targetBlocks,
-                                    targetImportScopes.getArrayRef());
+      auto imports =
+          collectImports(spAttr, targetBlocks, targetImportScopes.getArrayRef(),
+                         targetOp.getRegion(), enclosingScope);
       if (imports.empty()) {
         spAttr = mlir::LLVM::DISubprogramAttr::get(
             context, id, compilationUnit, Scope, name, name, funcFileAttr, line,
@@ -1215,6 +1509,7 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
       }
       if (!targetBlocks.empty())
         targetBlocks.run(targetOp.getRegion(), spAttr, enclosingScope);
+      attachScopedVariables(recId, spAttr);
       targetOp->setLoc(builder.getFusedLoc({targetOp.getLoc()}, spAttr));
     });
   };
@@ -1228,6 +1523,7 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
         /*annotations=*/{});
     funcOp->setLoc(builder.getFusedLoc({l}, spAttr));
     addTargetOpDISP();
+    annotateInlineLocations(funcOp);
     return;
   }
 
@@ -1236,32 +1532,8 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
   // declares such a name a lexical block, so that only the declaration of the
   // current branch is visible. A BLOCK construct may also declare a name of its
   // host again.
-  llvm::StringMap<llvm::SmallVector<fir::cg::XDeclareOp>> declaresByName;
-  funcOp.walk([&](fir::cg::XDeclareOp declOp) {
-    // TODO: Scope the names in outlined OpenMP regions too. A name there may be
-    // declared on a pointer loaded from the outlined function's argument, and
-    // at -O0 LLVM can lose such a variable in a lexical block.
-    if (declOp->getParentOfType<mlir::omp::OutlineableOpenMPOpInterface>())
-      return;
-    declaresByName[getNameInProcedure(declOp.getUniqName())].push_back(declOp);
-  });
   LexicalBlockBuilder lexicalBlocks(context, funcFileAttr);
-  for (auto &entry : declaresByName) {
-    llvm::ArrayRef<fir::cg::XDeclareOp> declOps = entry.getValue();
-    if (declOps.size() < 2)
-      continue;
-    // A name declared in a region of an operation in the same lexical scope,
-    // such as the private copy in an OpenMP loop, is visible in the region.
-    for (fir::cg::XDeclareOp declOp : declOps) {
-      fir::ScopeAttr lexicalScope = getLexicalScope(declOp.getLoc());
-      mlir::Operation *parentOp = declOp->getParentOp();
-      if (parentOp != funcOp &&
-          getLexicalScope(parentOp->getLoc()) == lexicalScope)
-        lexicalBlocks.scopedRegions.insert(declOp->getParentRegion());
-      else if (lexicalScope)
-        lexicalBlocks.lexicalScopes.insert(lexicalScope);
-    }
-  }
+  lexicalBlocks.collectDeclarations(funcOp);
 
   // The BLOCK constructs with USE statements import entities in their own
   // lexical block.
@@ -1292,8 +1564,9 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
         funcName, fullName, funcFileAttr, line, line, subprogramFlags,
         subTypeAttr, /*retainedNodes=*/{}, /*annotations=*/{});
 
-    retainedNodes = collectImports(spSelf, lexicalBlocks,
-                                   blockScopesWithUses.getArrayRef());
+    retainedNodes =
+        collectImports(spSelf, lexicalBlocks, blockScopesWithUses.getArrayRef(),
+                       funcOp.getBody());
     if (retainedNodes.empty()) {
       spAttr = mlir::LLVM::DISubprogramAttr::get(
           context, id, compilationUnit, Scope, funcName, fullName, funcFileAttr,
@@ -1305,6 +1578,7 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
           funcName, fullName, funcFileAttr, line, line, subprogramFlags,
           subTypeAttr, retainedNodes, /*annotations=*/{});
     }
+    attachScopedVariables(recId, spAttr);
   } else {
     spAttr = mlir::LLVM::DISubprogramAttr::get(
         context, id, compilationUnit, Scope, funcName, fullName, funcFileAttr,
@@ -1332,22 +1606,32 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
 
   if (!lexicalBlocks.empty())
     lexicalBlocks.run(funcOp.getBody(), spAttr);
+  annotateInlineLocations(funcOp);
 
-  funcOp.walk([&](fir::cg::XDeclareOp declOp) {
-    mlir::LLVM::DISubprogramAttr spScope = getScope(declOp, spAttr);
-    mlir::LLVM::DIScopeAttr scope = spScope;
-    if (auto fusedLoc = mlir::dyn_cast<mlir::FusedLoc>(declOp.getLoc()))
-      if (auto blockAttr =
+  auto getVariableScope =
+      [&](mlir::Operation *op) -> mlir::LLVM::DILocalScopeAttr {
+    if (auto inlined = getInlinedVariableScope(op->getLoc()))
+      return inlined;
+    if (auto fused = mlir::dyn_cast<mlir::FusedLoc>(op->getLoc()))
+      if (auto block =
               mlir::dyn_cast_if_present<mlir::LLVM::DILexicalBlockAttr>(
-                  fusedLoc.getMetadata()))
-        scope = blockAttr;
-    handleDeclareOp(declOp, fileAttr, scope, spScope, typeGen, symbolTable,
-                    dummyScope);
+                  fused.getMetadata()))
+        return block;
+    return getScope(op, spAttr);
+  };
+  funcOp.walk([&](fir::cg::XDeclareOp declOp) {
+    auto scope = getVariableScope(declOp);
+    mlir::LLVM::DIScopeAttr enclosing = scope;
+    while (auto block =
+               mlir::dyn_cast<mlir::LLVM::DILexicalBlockAttr>(enclosing))
+      enclosing = block.getScope();
+    handleDeclareOp(declOp, fileAttr, scope,
+                    mlir::cast<mlir::LLVM::DISubprogramAttr>(enclosing),
+                    typeGen, symbolTable, dummyScope);
   });
   funcOp.walk([&](fir::DeclareValueOp declOp) {
-    mlir::LLVM::DISubprogramAttr spTy = getScope(declOp, spAttr);
-    handleDeclareValueOp(declOp, fileAttr, spTy, typeGen, symbolTable,
-                         dummyScope);
+    handleDeclareValueOp(declOp, fileAttr, getVariableScope(declOp), typeGen,
+                         symbolTable, dummyScope);
   });
   // commonBlockMap ensures that we don't create multiple DICommonBlockAttr of
   // the same name in one function. But it is ok (rather required) to create
@@ -1550,10 +1834,63 @@ void AddDebugInfoPass::collectUseBindings(llvm::ArrayRef<fir::UseAttr> uses,
   }
 }
 
+// A debugger can treat imported declarations in an abstract inline scope as
+// global aliases. Describe unambiguous ONLY bindings to local definitions as
+// scoped variables sharing the original storage. Apply the same description
+// to an out-of-line copy of the source procedure. Whole modules, ambiguous
+// names and external declarations retain their import semantics.
+void AddDebugInfoPass::describeScopedOnlyBindings(fir::ScopeAttr source,
+                                                  mlir::LLVM::DIScopeAttr scope,
+                                                  ImportList &imports) {
+  bool inlined = inlineScopes.contains(source);
+  if ((!inlined && reusedRenames.empty()) || imports.nodes.empty() ||
+      !llvm::all_of(source.getUses(),
+                    [](fir::UseAttr use) { return use.getOnly(); }))
+    return;
+  auto owner = scope;
+  while (auto block = mlir::dyn_cast<mlir::LLVM::DILexicalBlockAttr>(owner))
+    owner = block.getScope();
+  auto subprogram = mlir::cast<mlir::LLVM::DISubprogramAttr>(owner);
+  llvm::DenseMap<mlir::StringAttr, const ModuleVariable *> bindings;
+  for (fir::UseAttr use : source.getUses())
+    for (fir::UseEntityAttr entity : use.getEntities()) {
+      auto found = moduleVariables.find(
+          {use.getEntityModule(entity), use.getEntityName(entity)});
+      const auto *variable =
+          found == moduleVariables.end() ? nullptr : &found->second;
+      auto [it, inserted] =
+          bindings.try_emplace(entity.getLocalName(), variable);
+      if (!inserted && it->second != variable)
+        it->second = nullptr;
+    }
+  llvm::erase_if(imports.nodes, [&](mlir::Attribute node) {
+    auto import = mlir::cast<mlir::LLVM::DIImportedEntityAttr>(node);
+    auto gv = mlir::cast<mlir::LLVM::DIGlobalVariableAttr>(import.getEntity());
+    auto name = import.getName() ? import.getName() : gv.getName();
+    if (!inlined && !reusedRenames.contains(name))
+      return false;
+    const ModuleVariable *variable = bindings.lookup(name);
+    auto storage = variable ? variable->storage : fir::GlobalOp{};
+    if (!storage || !storage.isInitialized())
+      return false;
+    auto *context = &getContext();
+    auto view = mlir::LLVM::DIGlobalVariableAttr::get(
+        context, scope, name, /*linkageName=*/{}, import.getFile(),
+        import.getLine(), gv.getType(), /*isLocalToUnit=*/true,
+        /*isDefined=*/true, gv.getAlignInBits());
+    auto expression = mlir::LLVM::DIGlobalVariableExpressionAttr::get(
+        context, view, variable->expression.getExpr());
+    pendingScopedVariables[subprogram.getRecId()].emplace_back(
+        variable->storage, expression);
+    // LLVM translation retains a scoped global expression on its subprogram.
+    return true;
+  });
+}
+
 // A debugger looking up an imported declaration without an address may use
 // the local Fortran name as an ELF symbol. A scoped declaration of the alias
 // gives its linkage name without an address or a relocation.
-void AddDebugInfoPass::describeExternalAliases(fir::ScopeAttr source,
+void AddDebugInfoPass::describeRenamedBindings(fir::ScopeAttr source,
                                                mlir::LLVM::DIScopeAttr scope,
                                                ImportList &imports,
                                                const ModuleBindings *visible) {
@@ -1565,18 +1902,7 @@ void AddDebugInfoPass::describeExternalAliases(fir::ScopeAttr source,
       return;
     auto gv =
         mlir::dyn_cast<mlir::LLVM::DIGlobalVariableAttr>(import.getEntity());
-    if (!gv || gv.getIsDefined() || !gv.getLinkageName())
-      return;
-    auto module = mlir::dyn_cast<mlir::LLVM::DIModuleAttr>(gv.getScope());
-    if (!module)
-      return;
-    auto it = moduleVariables.find({module.getName(), gv.getName()});
-    if (it == moduleVariables.end())
-      return;
-    auto storage = it->second.storage;
-    if (storage &&
-        (storage.getDataAttr() ||
-         !fir::isa_trivial(fir::unwrapSequenceType(storage.getType()))))
+    if (!gv)
       return;
     aliases.try_emplace(import.getName(), import);
   };
@@ -1589,8 +1915,7 @@ void AddDebugInfoPass::describeExternalAliases(fir::ScopeAttr source,
   if (aliases.empty())
     return;
 
-  // A local declaration shadows module imports. Introduce one only for a
-  // name with a unique ultimate object across all paths into this scope.
+  // Resolve the spelling across every USE path before giving it an address.
   ModuleBindings all;
   if (!visible) {
     collectUseBindings(source.getUses(), all);
@@ -1603,9 +1928,32 @@ void AddDebugInfoPass::describeExternalAliases(fir::ScopeAttr source,
 
   llvm::MapVector<mlir::StringAttr, mlir::Attribute> views;
   for (const auto &[name, import] : aliases) {
-    if (ambiguous.contains(name))
+    if (ambiguous.contains(name)) {
+      // Named imported declarations can make a debugger choose one of the
+      // candidates, or an enclosing variable of the same name. Preserve the
+      // candidates and mark their local spelling as having no unique value.
+      auto type = mlir::LLVM::DIBasicTypeAttr::get(
+          &getContext(), llvm::dwarf::DW_TAG_unspecified_type,
+          "ambiguous USE association", /*sizeInBits=*/0, /*encoding=*/0);
+      imports.nodes.push_back(mlir::LLVM::DILocalVariableAttr::get(
+          &getContext(), scope, name, import.getFile(), import.getLine(),
+          /*arg=*/0, /*alignInBits=*/0, type, mlir::LLVM::DIFlags::Artificial));
       continue;
+    }
     auto gv = mlir::cast<mlir::LLVM::DIGlobalVariableAttr>(import.getEntity());
+    if (gv.getIsDefined() || !gv.getLinkageName())
+      continue;
+    auto module = mlir::dyn_cast<mlir::LLVM::DIModuleAttr>(gv.getScope());
+    if (!module)
+      continue;
+    auto it = moduleVariables.find({module.getName(), gv.getName()});
+    if (it == moduleVariables.end())
+      continue;
+    auto storage = it->second.storage;
+    if (storage &&
+        (storage.getDataAttr() ||
+         !fir::isa_trivial(fir::unwrapSequenceType(storage.getType()))))
+      continue;
     auto view = mlir::LLVM::DIGlobalVariableAttr::get(
         &getContext(), scope, name, gv.getLinkageName(), import.getFile(),
         import.getLine(), gv.getType(), /*isLocalToUnit=*/false,
@@ -1624,6 +1972,23 @@ void AddDebugInfoPass::describeExternalAliases(fir::ScopeAttr source,
   for (const auto &entry : views)
     if (entry.second)
       imports.nodes.push_back(entry.second);
+}
+
+// The global is an independent entry point into the scope graph. Its view
+// must reach the complete subprogram even when translated before the code.
+void AddDebugInfoPass::attachScopedVariables(
+    mlir::DistinctAttr recId, mlir::LLVM::DISubprogramAttr subprogram) {
+  auto it = pendingScopedVariables.find(recId);
+  if (it == pendingScopedVariables.end())
+    return;
+  mlir::AttrTypeReplacer replacer;
+  replacer.addReplacement([&](mlir::LLVM::DISubprogramAttr owner) {
+    return std::make_pair(owner.getRecId() == recId ? subprogram : owner,
+                          mlir::WalkResult::skip());
+  });
+  for (auto [storage, expression] : it->second)
+    globalToGlobalExprsMap[storage].insert(replacer.replace(expression));
+  pendingScopedVariables.erase(it);
 }
 
 // Interpret all USE statements in one scoping unit together (F2023
@@ -1713,7 +2078,8 @@ void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
   // A transitive imported_module must carry the renames still in effect in
   // this scope, just as a direct imported_module does.
   if (!hasExternalReexports) {
-    describeExternalAliases(sourceScope, diScope, imports);
+    describeScopedOnlyBindings(sourceScope, diScope, imports);
+    describeRenamedBindings(sourceScope, diScope, imports);
     return;
   }
   ModuleBindings visible;
@@ -1759,7 +2125,7 @@ void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
         fir::getFileAttrFromLoc(loc, fileAttr), fir::getLineFromLoc(loc),
         /*name=*/{}, renames));
   }
-  describeExternalAliases(sourceScope, diScope, imports, &visible);
+  describeRenamedBindings(sourceScope, diScope, imports, &visible);
 }
 
 // A submodule has access to everything in the submodule directly above it, and
@@ -1817,6 +2183,9 @@ void AddDebugInfoPass::runOnOperation() {
   // object file at all.
   llvm::SmallVector<fir::ScopeAttr> listedModuleScopes;
   moduleMap.clear();
+  inlineScopes.clear();
+  reusedRenames.clear();
+  pendingScopedVariables.clear();
   moduleScopes.clear();
   definedModuleLocs.clear();
   moduleVariables.clear();
@@ -1935,6 +2304,7 @@ void AddDebugInfoPass::runOnOperation() {
   if (debugLevel == mlir::LLVM::DIEmissionKind::Full)
     collectModuleVariables(fileAttr, cuAttr, typeGen, symbolTable);
 
+  prepareInlineScopes(module, fileAttr, cuAttr, typeGen);
   module.walk([&](mlir::func::FuncOp funcOp) {
     handleFuncOp(funcOp, fileAttr, cuAttr, typeGen, &symbolTable);
   });

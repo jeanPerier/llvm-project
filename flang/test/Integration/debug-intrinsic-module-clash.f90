@@ -92,14 +92,35 @@ subroutine use_both()
   end block
 end subroutine
 
+subroutine use_user()
+  use, non_intrinsic :: iso_c_binding, only: v => c_int
+  print *, v
+end subroutine
+
+subroutine use_builtin()
+  use, intrinsic :: iso_c_binding, only: v => c_int
+  print *, v
+end subroutine
+
 ! The two constants need independent backing storage even when their module,
 ! Fortran name and PARAMETER attribute are identical.
-! CONST-DAG: @_QMiso_c_bindingECc_int = linkonce_odr constant i32 777, {{.*}}!dbg ![[USER:[0-9]+]]
-! CONST-DAG: @_QM__fortran_intrinsic__iso_c_bindingECc_int = linkonce_odr constant i32 4, {{.*}}!dbg ![[INTR:[0-9]+]]
+! CONST-DAG: @_QMiso_c_bindingECc_int = linkonce_odr constant i32 777, {{.*}}!dbg ![[USER:[0-9]+]], !dbg ![[UV:[0-9]+]]
+! CONST-DAG: @_QM__fortran_intrinsic__iso_c_bindingECc_int = linkonce_odr constant i32 4, {{.*}}!dbg ![[INTR:[0-9]+]], !dbg ![[IV:[0-9]+]]
 ! CONST-DAG: ![[USER]] = !DIGlobalVariableExpression(var: ![[U:[0-9]+]],
 ! CONST-DAG: ![[INTR]] = !DIGlobalVariableExpression(var: ![[I:[0-9]+]],
 ! CONST-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "user_value", {{.*}}entity: ![[U]],
 ! CONST-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "builtin_value", {{.*}}entity: ![[I]],
+
+! Both procedures call their constant v. Each subprogram retains the
+! expression attached to its own backing storage.
+! CONST-DAG: ![[UV]] = !DIGlobalVariableExpression(var: ![[USER_V:[0-9]+]],
+! CONST-DAG: ![[IV]] = !DIGlobalVariableExpression(var: ![[INTR_V:[0-9]+]],
+! CONST-DAG: ![[USER_V]] = distinct !DIGlobalVariable(name: "v", scope: ![[USER_SP:[0-9]+]],
+! CONST-DAG: ![[INTR_V]] = distinct !DIGlobalVariable(name: "v", scope: ![[INTR_SP:[0-9]+]],
+! CONST-DAG: ![[USER_SP]] = distinct !DISubprogram(name: "use_user", {{.*}}retainedNodes: ![[USER_NODES:[0-9]+]])
+! CONST-DAG: ![[INTR_SP]] = distinct !DISubprogram(name: "use_builtin", {{.*}}retainedNodes: ![[INTR_NODES:[0-9]+]])
+! CONST-DAG: ![[USER_NODES]] = !{![[UV]]}
+! CONST-DAG: ![[INTR_NODES]] = !{![[IV]]}
 
 !--- sep-tu.f90
 subroutine sep_both(res)
