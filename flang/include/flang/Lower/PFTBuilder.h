@@ -405,8 +405,11 @@ struct Evaluation : EvaluationVariant {
   // may be associated with an arbitrary number of nested preheader, header,
   // and mask blocks.
   //
-  // The printIndex member is only set for statements. It is used for dumps
-  // (and debugging) and does not affect FIR generation.
+  // The printIndex member is set for action, construct and end statements and
+  // executable directives. It numbers them in lexical order within a
+  // procedure. It is used for dumps (and debugging), and can tell apart
+  // statements that start at the same source position, e.g. in a macro
+  // expansion. It does not affect code generation.
 
   PftNode parent;
   parser::CharBlock position{};
@@ -430,7 +433,7 @@ struct Evaluation : EvaluationVariant {
   // because directive lowering already consumed it.
   bool skipNextLowering{false};
   mlir::Block *block{nullptr}; // isNewBlock block (ActionStmt, ConstructStmt)
-  int printIndex{0}; // (ActionStmt, ConstructStmt) evaluation index for dumps
+  int printIndex{0}; // (ActionStmt, ConstructStmt) lexical evaluation index
 };
 
 using ProgramVariant =
