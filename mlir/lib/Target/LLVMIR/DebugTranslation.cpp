@@ -58,6 +58,22 @@ void DebugTranslation::addModuleFlagsIfNotPresent() {
   }
 }
 
+void DebugTranslation::finalizeExternalModuleGlobals() {
+  if (externalModuleGlobals.empty())
+    return;
+  // Function bodies can introduce additional compile units via inlined
+  // locations. An external DIModule only has an unambiguous owner if there
+  // is exactly one unit in the completed module.
+  llvm::NamedMDNode *units = llvmModule.getNamedMetadata("llvm.dbg.cu");
+  if (!units || units->getNumOperands() != 1)
+    return;
+  auto *unit = cast<llvm::DICompileUnit>(units->getOperand(0));
+  SmallVector<llvm::Metadata *> globals;
+  llvm::append_range(globals, unit->getGlobalVariables());
+  llvm::append_range(globals, externalModuleGlobals);
+  unit->replaceGlobalVariables(llvm::MDTuple::get(llvmCtx, globals));
+}
+
 /// Translate the debug information for the given function.
 void DebugTranslation::translate(LLVMFuncOp func, llvm::Function &llvmFunc) {
   if (!debugEmissionIsEnabled)
@@ -319,9 +335,27 @@ llvm::DILabel *DebugTranslation::translateImpl(DILabelAttr attr) {
 }
 
 llvm::DILexicalBlock *DebugTranslation::translateImpl(DILexicalBlockAttr attr) {
-  return llvm::DILexicalBlock::getDistinct(llvmCtx, translate(attr.getScope()),
-                                           translate(attr.getFile()),
-                                           attr.getLine(), attr.getColumn());
+  // Translating the parent subprogram may visit this same block through
+  // a retained imported entity, with a recursive reference to the parent.
+  llvm::DIScope *scope = translate(attr.getScope());
+  llvm::DIFile *file = translate(attr.getFile());
+  DistinctAttr id = attr.getId();
+  if (!id)
+    return llvm::DILexicalBlock::getDistinct(llvmCtx, scope, file,
+                                             attr.getLine(), attr.getColumn());
+  // Completing the recursive parent replaced its temporary node in the
+  // translated block. Blocks that share the id but describe another position
+  // or parent are different blocks.
+  SmallVector<llvm::DILexicalBlock *, 1> &blocks = lexicalBlocks[id];
+  for (llvm::DILexicalBlock *block : blocks)
+    if (block->getScope() == scope && block->getFile() == file &&
+        block->getLine() == attr.getLine() &&
+        block->getColumn() == attr.getColumn())
+      return block;
+  auto *block = llvm::DILexicalBlock::getDistinct(
+      llvmCtx, scope, file, attr.getLine(), attr.getColumn());
+  blocks.push_back(block);
+  return block;
 }
 
 llvm::DILexicalBlockFile *

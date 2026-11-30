@@ -785,6 +785,111 @@ llvm.func @test() {
 // CHECK: ![[FILE]] = !DIFile(filename: "test.f90"{{.*}})
 // -----
 
+// Test that a variable of a common block in a module is a global variable of
+// its compile unit.
+#bt = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32>
+#file = #llvm.di_file<"test.f90" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_Fortran95,
+ file = #file, isOptimized = false, emissionKind = Full>
+#module = #llvm.di_module<file = #file, scope = #cu, name = "m", line = 1>
+#di_common_block = #llvm.di_common_block<scope = #module, name = "block",
+ file = #file, line = 3>
+#global_var = #llvm.di_global_variable<scope = #di_common_block, name = "a",
+ file = #file, line = 2, type = #bt, isDefined = true>
+#var_expression = #llvm.di_global_variable_expression<var = #global_var,
+ expr = <>>
+
+llvm.mlir.global common @block_(dense<0> : tensor<8xi8>)
+  {dbg_exprs = [#var_expression]} : !llvm.array<8 x i8>
+
+// CHECK: @block_ = common global [8 x i8] zeroinitializer, !dbg ![[EXPR:[0-9]+]]
+// CHECK: ![[EXPR]] = !DIGlobalVariableExpression(var: ![[VAR:[0-9]+]], expr: !DIExpression())
+// CHECK: ![[VAR]] = distinct !DIGlobalVariable(name: "a", scope: ![[BLOCK:[0-9]+]]
+// CHECK: ![[BLOCK]] = !DICommonBlock(scope: ![[MODULE:[0-9]+]], declaration: null, name: "block"
+// CHECK: ![[MODULE]] = !DIModule(scope: ![[CU:[0-9]+]], name: "m"
+// CHECK: ![[CU]] = distinct !DICompileUnit({{.*}}globals: ![[GLOBALS:[0-9]+]]
+// CHECK: ![[GLOBALS]] = !{![[EXPR]]}
+// -----
+
+// The compile unit describes storage for both a local and an imported COMMON
+// block. Module variables with no storage here keep their debug metadata,
+// but their addresses must not appear in the compile unit's globals.
+#bt = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32>
+#file = #llvm.di_file<"test.f90" in "">
+#cu = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_Fortran95,
+ file = #file, isOptimized = false, emissionKind = Full>
+#subroutine_ty = #llvm.di_subroutine_type<callingConvention = DW_CC_normal>
+#sp = #llvm.di_subprogram<id = distinct[1]<>, compileUnit = #cu, scope = #file,
+ name = "sub", file = #file, line = 1, scopeLine = 1,
+ subprogramFlags = Definition, type = #subroutine_ty>
+#lb = #llvm.di_lexical_block<scope = #sp, file = #file, line = 2, column = 3>
+#cb_in_lb = #llvm.di_common_block<scope = #lb, name = "cblk", file = #file, line = 3>
+#cb_var = #llvm.di_global_variable<scope = #cb_in_lb, name = "x", file = #file,
+ line = 3, type = #bt, isDefined = true>
+#cb_expr = #llvm.di_global_variable_expression<var = #cb_var, expr = <>>
+#ext_mod = #llvm.di_module<name = "ext_m", isDecl = true>
+#ext_cb = #llvm.di_common_block<scope = #ext_mod, name = "shared", file = #file, line = 3>
+#member = #llvm.di_global_variable<scope = #ext_cb, name = "member",
+ file = #file, line = 3, type = #bt>
+#member_expr = #llvm.di_global_variable_expression<var = #member,
+ expr = <[DW_OP_plus_uconst(4)]>>
+#ext_var = #llvm.di_global_variable<scope = #ext_mod, name = "y",
+ linkageName = "_QMext_mEy", file = #file, line = 4, type = #bt>
+#ext_expr = #llvm.di_global_variable_expression<var = #ext_var, expr = <>>
+#avail_expr = #llvm.di_global_variable_expression<var = <scope = #ext_mod,
+ name = "z", file = #file, line = 5, type = #bt>, expr = <>>
+
+llvm.mlir.global common @cblk_(dense<0> : tensor<4xi8>)
+  {dbg_exprs = [#cb_expr]} : !llvm.array<4 x i8>
+llvm.mlir.global common @shared_(dense<0> : tensor<8xi8>)
+  {dbg_exprs = [#member_expr]} : !llvm.array<8 x i8>
+llvm.mlir.global external @_QMext_mEy() {dbg_exprs = [#ext_expr]} : i32
+llvm.mlir.global available_externally @_QMext_mEz(1 : i32) {dbg_exprs = [#avail_expr]} : i32
+llvm.func @sub() {
+  llvm.return
+} loc(fused<#sp>["test.f90":1:1])
+
+// CHECK: @cblk_ = common global [4 x i8] zeroinitializer, !dbg ![[CB_EXPR:[0-9]+]]
+// CHECK: @shared_ = common global [8 x i8] zeroinitializer, !dbg ![[MEMBER_EXPR:[0-9]+]]
+// CHECK: @_QMext_mEy = external global i32, !dbg !{{[0-9]+}}
+// CHECK: @_QMext_mEz = available_externally global i32 1, !dbg !{{[0-9]+}}
+// CHECK-DAG: ![[CU:[0-9]+]] = distinct !DICompileUnit({{.*}}globals: ![[GLOBALS:[0-9]+]]
+// CHECK-DAG: ![[GLOBALS]] = !{![[CB_EXPR]], ![[MEMBER_EXPR]]}
+// CHECK-DAG: distinct !DISubprogram(name: "sub", scope: !{{[0-9]+}}, file: !{{[0-9]+}}, line: 1, type: !{{[0-9]+}}, scopeLine: 1, spFlags: DISPFlagDefinition, unit: ![[CU]])
+// -----
+
+// An inlined procedure can be the only reference to another compile unit.
+// Even if storage is emitted here, neither CU owns an external module's
+// variable merely because the other CU has no top-level function definition.
+#file = #llvm.di_file<"caller.f90" in "">
+#other = #llvm.di_file<"inlined.f90" in "">
+#a = #llvm.di_compile_unit<id = distinct[0]<>, sourceLanguage = DW_LANG_Fortran95,
+ file = #file, isOptimized = true, emissionKind = Full>
+#b = #llvm.di_compile_unit<id = distinct[1]<>, sourceLanguage = DW_LANG_Fortran95,
+ file = #other, isOptimized = true, emissionKind = Full>
+#ty = #llvm.di_subroutine_type<callingConvention = DW_CC_normal>
+#caller = #llvm.di_subprogram<id = distinct[2]<>, compileUnit = #a, scope = #file,
+ name = "caller", file = #file, line = 1, scopeLine = 1, subprogramFlags = Definition, type = #ty>
+#callee = #llvm.di_subprogram<id = distinct[3]<>, compileUnit = #b, scope = #other,
+ name = "inlined", file = #other, line = 1, scopeLine = 1, subprogramFlags = Definition, type = #ty>
+#ext = #llvm.di_module<name = "m", isDecl = true>
+#bt = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32>
+#var = #llvm.di_global_variable<scope = #ext, name = "x", file = #other, line = 3, type = #bt>
+#expr = #llvm.di_global_variable_expression<var = #var, expr = <>>
+
+llvm.mlir.global common @shared(0 : i32) {dbg_exprs = [#expr]} : i32
+llvm.func @caller() -> i32 {
+  %p = llvm.mlir.addressof @shared : !llvm.ptr
+  %v = llvm.load %p : !llvm.ptr -> i32 loc(callsite(fused<#callee>["inlined.f90":3:2] at fused<#caller>["caller.f90":4:2]))
+  llvm.return %v : i32
+} loc(fused<#caller>["caller.f90":1:1])
+
+// CHECK: @shared = common global i32 0, !dbg
+// CHECK: !llvm.dbg.cu = !{![[A:[0-9]+]], ![[B:[0-9]+]]}
+// CHECK-DAG: ![[A]] = distinct !DICompileUnit({{.*}}emissionKind: FullDebug)
+// CHECK-DAG: ![[B]] = distinct !DICompileUnit({{.*}}emissionKind: FullDebug)
+// -----
+
 // Test multiple DIGlobalVariableExpression on a global.
 #bt = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32>
 #file = #llvm.di_file<"test.f90" in "">

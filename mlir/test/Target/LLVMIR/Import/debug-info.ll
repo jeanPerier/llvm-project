@@ -66,8 +66,8 @@ define i32 @lexical_block(i32 %arg1) {
 }
 ; CHECK: #[[FILE:.+]] = #llvm.di_file<"debug-info.ll" in "/">
 ; CHECK: #[[SP:.+]] = #llvm.di_subprogram<id = distinct[{{.*}}]<>, compileUnit =
-; CHECK: #[[LB0:.+]] = #llvm.di_lexical_block<scope = #[[SP]]>
-; CHECK: #[[LB1:.+]] = #llvm.di_lexical_block<scope = #[[SP]], file = #[[FILE]], line = 2, column = 2>
+; CHECK: #[[LB0:.+]] = #llvm.di_lexical_block<scope = #[[SP]], id = distinct{{.*}}>
+; CHECK: #[[LB1:.+]] = #llvm.di_lexical_block<scope = #[[SP]], file = #[[FILE]], line = 2, column = 2, id = distinct{{.*}}>
 ; CHECK: #[[LOC0]] = loc(fused<#[[LB0]]>[{{.*}}])
 ; CHECK: #[[LOC1]] = loc(fused<#[[LB1]]>[{{.*}}])
 

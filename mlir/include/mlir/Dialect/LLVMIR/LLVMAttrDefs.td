@@ -736,18 +736,29 @@ def LLVM_DIGlobalVariable : LLVM_Attr<"DIGlobalVariable", "di_global_variable",
 
 def LLVM_DILexicalBlockAttr : LLVM_Attr<"DILexicalBlock", "di_lexical_block",
                                         /*traits=*/[], "DILocalScopeAttr"> {
+  let description = [{
+    An optional distinct ID identifies one lexical block across references.
+    For example, a subprogram's retained imports can describe the same block
+    as instructions, using the subprogram's recursive self reference as their
+    enclosing scope.
+  }];
   let parameters = (ins
     "DIScopeAttr":$scope,
     OptionalParameter<"DIFileAttr">:$file,
     OptionalParameter<"unsigned">:$line,
-    OptionalParameter<"unsigned">:$column
+    OptionalParameter<"unsigned">:$column,
+    OptionalParameter<"DistinctAttr">:$id
   );
   let builders = [
+    AttrBuilder<(ins "DIScopeAttr":$scope, "DIFileAttr":$file,
+                     "unsigned":$line, "unsigned":$column), [{
+      return $_get($_ctxt, scope, file, line, column, DistinctAttr{});
+    }]>,
     AttrBuilderWithInferredContext<(ins
       "DIScopeAttr":$scope, "DIFileAttr":$file, "unsigned":$line,
       "unsigned":$column
     ), [{
-      return $_get(scope.getContext(), scope, file, line, column);
+      return $_get(scope.getContext(), scope, file, line, column, DistinctAttr{});
     }]>
   ];
   let assemblyFormat = "`<` struct(params) `>`";
