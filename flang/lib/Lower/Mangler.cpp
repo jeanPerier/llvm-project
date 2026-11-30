@@ -81,6 +81,14 @@ Fortran::lower::mangle::mangleName(std::string &name,
   return fir::NameUniquer::doGenerated(modules, procs, blockId, name);
 }
 
+std::string
+Fortran::lower::mangle::moduleName(const Fortran::semantics::Symbol &module) {
+  llvm::StringRef name = toStringRef(module.name());
+  if (module.owner().IsIntrinsicModules() && !name.starts_with("__fortran_"))
+    return ("__fortran_intrinsic__" + name).str();
+  return name.str();
+}
+
 // Mangle the name of \p symbol to make it globally unique.
 std::string Fortran::lower::mangle::mangleName(
     const Fortran::semantics::Symbol &symbol, ScopeBlockIdMap &scopeBlockIdMap,
@@ -102,6 +110,14 @@ std::string Fortran::lower::mangle::mangleName(
 
   // mangle ObjectEntityDetails or AssocEntityDetails symbols.
   auto mangleObject = [&]() -> std::string {
+    // Named constants of intrinsic modules are materialized in their using
+    // units with linkonce_odr linkage. A user module of the same name can
+    // define a different constant, including in a separately compiled file.
+    const auto &owner = ultimateSymbol.owner();
+    if (Fortran::semantics::IsNamedConstant(ultimateSymbol) &&
+        owner.IsModule() && owner.parent().IsIntrinsicModules())
+      return fir::NameUniquer::doConstant({moduleName(*owner.symbol())}, {}, 0,
+                                          symbolName);
     std::tie(modules, procs, blockId) =
         ancestors(ultimateSymbol, scopeBlockIdMap);
     if (Fortran::semantics::IsNamedConstant(ultimateSymbol))

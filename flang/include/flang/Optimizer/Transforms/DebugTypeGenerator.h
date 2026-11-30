@@ -23,6 +23,8 @@
 
 namespace fir {
 
+class ModuleVarAttr;
+
 /// Special cache to deal with the fact that mlir::LLVM::DITypeAttr for
 /// derived types may only be valid in specific nesting contexts in presence
 /// of derived type recursion and cannot be cached for the whole compilation.
@@ -112,6 +114,14 @@ public:
                                      mlir::LLVM::DIScopeAttr scope,
                                      fir::cg::XDeclareOp declOp);
 
+  /// Use the member type and constant array origins from the source object
+  /// when they cannot be recovered from the storage or declaration.
+  mlir::LLVM::DITypeAttr
+  convertModuleVariableType(mlir::Type storageType, fir::ModuleVarAttr source,
+                            mlir::LLVM::DIFileAttr fileAttr,
+                            mlir::LLVM::DIScopeAttr scope,
+                            fir::cg::XDeclareOp declOp);
+
   /// Whether \p val is held in a stack slot for the variable declared by
   /// \p declOp, which makes a fake use of it unnecessary.
   bool hasBoundSlot(mlir::Value val, fir::cg::XDeclareOp declOp) const;
@@ -125,10 +135,10 @@ private:
                                           mlir::LLVM::DIFileAttr fileAttr,
                                           mlir::LLVM::DIScopeAttr scope,
                                           fir::cg::XDeclareOp declOp);
-  mlir::LLVM::DITypeAttr convertSequenceType(fir::SequenceType seqTy,
-                                             mlir::LLVM::DIFileAttr fileAttr,
-                                             mlir::LLVM::DIScopeAttr scope,
-                                             fir::cg::XDeclareOp declOp);
+  mlir::LLVM::DITypeAttr
+  convertSequenceType(fir::SequenceType seqTy, mlir::LLVM::DIFileAttr fileAttr,
+                      mlir::LLVM::DIScopeAttr scope, fir::cg::XDeclareOp declOp,
+                      llvm::ArrayRef<int64_t> lowerBounds = {});
   mlir::LLVM::DITypeAttr convertVectorType(fir::VectorType vecTy,
                                            mlir::LLVM::DIFileAttr fileAttr,
                                            mlir::LLVM::DIScopeAttr scope,

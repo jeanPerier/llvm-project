@@ -15,6 +15,7 @@
 #include "flang/Optimizer/Transforms/DebugTypeGenerator.h"
 #include "flang/Optimizer/Builder/FIRBuilder.h"
 #include "flang/Optimizer/CodeGen/DescriptorModel.h"
+#include "flang/Optimizer/Dialect/FIRAttr.h"
 #include "flang/Optimizer/Support/InternalNames.h"
 #include "flang/Optimizer/Support/Utils.h"
 #include "mlir/Pass/Pass.h"
@@ -617,7 +618,8 @@ mlir::LLVM::DITypeAttr DebugTypeGenerator::convertTupleType(
 
 mlir::LLVM::DITypeAttr DebugTypeGenerator::convertSequenceType(
     fir::SequenceType seqTy, mlir::LLVM::DIFileAttr fileAttr,
-    mlir::LLVM::DIScopeAttr scope, fir::cg::XDeclareOp declOp) {
+    mlir::LLVM::DIScopeAttr scope, fir::cg::XDeclareOp declOp,
+    llvm::ArrayRef<int64_t> lowerBounds) {
   mlir::MLIRContext *context = module.getContext();
 
   llvm::SmallVector<mlir::LLVM::DINodeAttr> elements;
@@ -645,7 +647,9 @@ mlir::LLVM::DITypeAttr DebugTypeGenerator::convertSequenceType(
       } else
         lowerAttr = generateArtificialVariable(
             context, declOp.getShift()[index], fileAttr, scope, declOp);
-    }
+    } else if (lowerBounds.size() == seqTy.getShape().size() &&
+               lowerBounds[index] != 1)
+      lowerAttr = mlir::IntegerAttr::get(intTy, lowerBounds[index]);
 
     if (dim == seqTy.getUnknownExtent()) {
       // This path is taken for both assumed size array or when the size of the
@@ -817,6 +821,17 @@ mlir::LLVM::DITypeAttr DebugTypeGenerator::convertPointerLikeType(
       /*alignInBits=*/0, /*offset=*/0,
       /*optional<address space>=*/std::nullopt,
       /*flags=*/mlir::LLVM::DIFlags::Zero, /*extra data=*/nullptr);
+}
+
+mlir::LLVM::DITypeAttr DebugTypeGenerator::convertModuleVariableType(
+    mlir::Type storageType, fir::ModuleVarAttr source,
+    mlir::LLVM::DIFileAttr fileAttr, mlir::LLVM::DIScopeAttr scope,
+    fir::cg::XDeclareOp declOp) {
+  mlir::Type type = source.getType() ? source.getType() : storageType;
+  if (auto seqTy = mlir::dyn_cast<fir::SequenceType>(type))
+    return convertSequenceType(seqTy, fileAttr, scope, declOp,
+                               source.getLbounds());
+  return convertType(type, fileAttr, scope, declOp);
 }
 
 mlir::LLVM::DITypeAttr

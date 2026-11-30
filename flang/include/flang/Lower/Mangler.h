@@ -35,6 +35,10 @@ namespace lower::mangle {
 using ScopeBlockIdMap =
     llvm::DenseMap<Fortran::semantics::Scope *, std::int64_t>;
 
+/// Name a module in the source namespace, distinguishing intrinsic modules
+/// from user modules with the same Fortran name.
+std::string moduleName(const semantics::Symbol &module);
+
 /// Convert a front-end symbol to a unique internal name.
 /// A symbol that could be in a block scope must provide a ScopeBlockIdMap.
 /// If \p keepExternalInScope is true, mangling an external symbol retains
