@@ -1,0 +1,110 @@
+//===-- ConvertScopes.h -- Lowering of Fortran scopes -----------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Coding style: https://mlir.llvm.org/getting_started/DeveloperGuide/
+//
+//===----------------------------------------------------------------------===//
+///
+/// Lowering of the Fortran scopes and USE associations that the debug
+/// information describes.
+///
+//===----------------------------------------------------------------------===//
+
+#ifndef FORTRAN_LOWER_CONVERTSCOPES_H
+#define FORTRAN_LOWER_CONVERTSCOPES_H
+
+#include "flang/Lower/PFTBuilder.h"
+#include "flang/Optimizer/Dialect/FIRAttr.h"
+#include "mlir/IR/Location.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
+#include <functional>
+
+namespace mlir::func {
+class FuncOp;
+}
+
+namespace Fortran::lower {
+class AbstractConverter;
+
+/// Describes the scopes of the program unit being lowered with `#fir.scope`
+/// attributes. A procedure or construct scope is attached to the locations of
+/// the operations it contains. Module scopes are attached to the location of
+/// the MLIR module.
+class ScopeConverter {
+public:
+  /// Generates the location of a source position, outside of any scope.
+  using SourceLocationGenerator =
+      std::function<mlir::Location(const Fortran::parser::CharBlock &)>;
+
+  ScopeConverter(AbstractConverter &converter,
+                 SourceLocationGenerator genSourceLocation)
+      : converter{converter}, genSourceLocation{std::move(genSourceLocation)} {}
+
+  /// Whether scopes are described.
+  bool isEnabled() const;
+
+  /// Describe a module defined in this unit.
+  void genDefinedModuleScope(Fortran::lower::pft::ModuleLikeUnit &mod);
+
+  /// Describe the scope of the procedure being lowered in the location of its
+  /// function.
+  void genProcedureScope(Fortran::lower::pft::FunctionLikeUnit &funit,
+                         mlir::func::FuncOp func);
+
+  /// Return the scope of the procedure being lowered, if any.
+  fir::ScopeAttr getProcedureScope() const { return procedureScope; }
+
+  /// Forget the scope of the procedure that has been lowered.
+  void endProcedure() { procedureScope = {}; }
+
+  /// Describe the scope of a construct, or of a branch of a construct, that
+  /// starts at \p loc.
+  fir::ScopeAttr genConstructScope(fir::ScopeAttr parent, mlir::Location loc,
+                                   llvm::ArrayRef<fir::UseAttr> uses = {});
+
+  /// Describe a USE statement, or return null if it makes no data object
+  /// visible.
+  fir::UseAttr genUseAttr(const Fortran::lower::pft::UseStmt &useStmt);
+
+  /// Whether a module has been used or defined in this unit.
+  bool hasModuleScopes() const { return !moduleScopes.empty(); }
+
+  /// Attach the module scopes to the location of the MLIR module.
+  void attachModuleScopes();
+
+private:
+  llvm::SmallVector<fir::UseAttr>
+  genUseAttrs(const Fortran::lower::pft::UseStmtList &useStmts);
+  fir::ScopeAttr getModuleScope(const Fortran::semantics::Scope &scope);
+  fir::ScopeAttr genModuleScope(const Fortran::semantics::Scope &scope,
+                                mlir::Location loc,
+                                llvm::ArrayRef<fir::UseAttr> uses);
+  mlir::MLIRContext &getMLIRContext();
+
+  AbstractConverter &converter;
+  SourceLocationGenerator genSourceLocation;
+
+  /// Debug scopes of the primary entry points of procedures, and of the
+  /// ENTRY statements.
+  llvm::DenseMap<const Fortran::semantics::Scope *, fir::ScopeAttr>
+      procedureScopes;
+  llvm::DenseMap<const Fortran::lower::pft::Evaluation *, fir::ScopeAttr>
+      entryScopes;
+
+  /// A USE references one of these module descriptions by source name.
+  llvm::MapVector<const Fortran::semantics::Scope *, fir::ScopeAttr>
+      moduleScopes;
+
+  /// Debug information scope of the procedure being lowered.
+  fir::ScopeAttr procedureScope;
+};
+
+} // namespace Fortran::lower
+
+#endif // FORTRAN_LOWER_CONVERTSCOPES_H

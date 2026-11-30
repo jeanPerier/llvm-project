@@ -10,6 +10,7 @@ add_flang_library(FortranLower
   ConvertConstant.cpp
   ConvertExprToHLFIR.cpp
   ConvertProcedureDesignator.cpp
+  ConvertScopes.cpp
   ConvertType.cpp
   ConvertVariable.cpp
   CUDA.cpp

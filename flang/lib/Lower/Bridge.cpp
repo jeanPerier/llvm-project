@@ -19,6 +19,7 @@
 #include "flang/Lower/CallInterface.h"
 #include "flang/Lower/ConvertCall.h"
 #include "flang/Lower/ConvertExprToHLFIR.h"
+#include "flang/Lower/ConvertScopes.h"
 #include "flang/Lower/ConvertType.h"
 #include "flang/Lower/ConvertVariable.h"
 #include "flang/Lower/DirectivesCommon.h"
@@ -57,6 +58,7 @@
 #include "flang/Optimizer/Support/DataLayout.h"
 #include "flang/Optimizer/Support/FatalError.h"
 #include "flang/Optimizer/Support/InternalNames.h"
+#include "flang/Optimizer/Support/Utils.h"
 #include "flang/Optimizer/Transforms/Passes.h"
 #include "flang/Parser/parse-tree-visitor.h"
 #include "flang/Parser/parse-tree.h"
@@ -161,7 +163,7 @@ struct ConstructContext {
   Fortran::lower::StatementContext &stmtCtx; // construct exit code
   std::optional<hlfir::Entity> selector;     // construct selector, if any.
   bool pushedScope = false; // was a scoped pushed for this construct?
-  fir::LexicalScopeAttr lexicalScope; // scope of the current branch, if any
+  fir::ScopeAttr lexicalScope; // debug scope of the current branch, if any
 };
 
 /// Helper to gather the lower bounds of array components with non deferred
@@ -227,159 +229,6 @@ static mlir::FlatSymbolRefAttr gatherComponentInit(
   std::string name = fir::NameUniquer::getComponentInitName(
       derivedType.getName(), toStringRef(sym.name()));
   return mlir::FlatSymbolRefAttr::get(mlirContext, name);
-}
-
-/// Emit a single fir.use_stmt from preserved frontend USE metadata.
-static void emitUseStmtOp(Fortran::lower::AbstractConverter &converter,
-                          mlir::OpBuilder &builder, mlir::Location loc,
-                          const Fortran::semantics::PreservedUseStmt &stmt,
-                          const Fortran::semantics::Scope &lookupScope) {
-  mlir::MLIRContext *context = builder.getContext();
-  mlir::StringAttr moduleNameAttr =
-      mlir::StringAttr::get(context, stmt.moduleName);
-
-  // Helper function to get mangled name for a symbol
-  auto getMangledName = [&](const std::string &localName) -> std::string {
-    Fortran::parser::CharBlock charBlock{localName.data(), localName.size()};
-    const auto *sym = lookupScope.FindSymbol(charBlock);
-    if (!sym)
-      return "";
-
-    const auto &ultimateSym = sym->GetUltimate();
-
-    // Skip cases which can cause mangleName to fail.
-    if (ultimateSym.has<Fortran::semantics::DerivedTypeDetails>())
-      return "";
-
-    if (ultimateSym.has<Fortran::semantics::UseErrorDetails>())
-      return "";
-
-    if (const auto *generic =
-            ultimateSym.detailsIf<Fortran::semantics::GenericDetails>()) {
-      if (!generic->specific())
-        return "";
-    }
-
-    return converter.mangleName(ultimateSym);
-  };
-
-  llvm::SmallVector<mlir::Attribute> onlySymbolAttrs;
-  llvm::SmallVector<mlir::Attribute> renameAttrs;
-
-  for (const auto &name : stmt.onlyNames) {
-    std::string mangledName = getMangledName(name);
-    if (!mangledName.empty())
-      onlySymbolAttrs.push_back(
-          mlir::FlatSymbolRefAttr::get(context, mangledName));
-  }
-
-  for (const auto &local : stmt.renames) {
-    std::string mangledName = getMangledName(local);
-    if (!mangledName.empty()) {
-      auto localAttr = mlir::StringAttr::get(context, local);
-      auto symbolRef = mlir::FlatSymbolRefAttr::get(context, mangledName);
-      renameAttrs.push_back(
-          fir::UseRenameAttr::get(context, localAttr, symbolRef));
-    }
-  }
-
-  mlir::ArrayAttr onlySymbolsAttr =
-      onlySymbolAttrs.empty() ? mlir::ArrayAttr()
-                              : mlir::ArrayAttr::get(context, onlySymbolAttrs);
-  mlir::ArrayAttr renamesAttr =
-      renameAttrs.empty() ? mlir::ArrayAttr()
-                          : mlir::ArrayAttr::get(context, renameAttrs);
-  mlir::BoolAttr hasOnlyWithRenamesAttr =
-      mlir::BoolAttr::get(context, stmt.hasOnlyWithRenames);
-
-  fir::UseStmtOp::create(builder, loc, moduleNameAttr, onlySymbolsAttr,
-                         renamesAttr, hasOnlyWithRenamesAttr);
-}
-
-/// Emit fir.module_debug_imports for USE statements in a module. The operation
-/// is emitted for every module, even one with no USE statement, because its
-/// location is also what tells AddDebugInfo the line of the MODULE statement.
-static void
-emitModuleDebugImports(Fortran::lower::AbstractConverter &converter,
-                       mlir::OpBuilder &builder, mlir::Location loc,
-                       const Fortran::lower::pft::ModuleLikeUnit &mod) {
-  if (!converter.getLoweringOptions().getPreserveUseDebugInfo())
-    return;
-
-  const Fortran::semantics::Scope &modScope = mod.getScope();
-  const Fortran::semantics::Symbol *modSym = modScope.symbol();
-  if (!modSym)
-    return;
-
-  mlir::ModuleOp mlirModule = converter.getModuleOp();
-  mlir::OpBuilder::InsertionGuard guard(builder);
-  builder.setInsertionPoint(mlirModule.getBody(), mlirModule.getBody()->end());
-
-  // A submodule is named after its ancestor module in the debug info, and has
-  // access to everything in the submodule directly above it, so record both.
-  mlir::StringAttr ancestorNameAttr;
-  mlir::StringAttr parentNameAttr;
-  if (const auto *details{
-          modSym->detailsIf<Fortran::semantics::ModuleDetails>()};
-      details && details->isSubmodule()) {
-    if (const Fortran::semantics::Scope *ancestor{details->ancestor()};
-        ancestor && ancestor->symbol())
-      ancestorNameAttr = mlir::StringAttr::get(
-          builder.getContext(), ancestor->symbol()->name().ToString());
-    if (const Fortran::semantics::Scope *parent{details->parent()};
-        parent && parent->symbol())
-      parentNameAttr = mlir::StringAttr::get(
-          builder.getContext(), parent->symbol()->name().ToString());
-  }
-
-  auto op = fir::ModuleDebugImportsOp::create(
-      builder, loc,
-      mlir::StringAttr::get(builder.getContext(), modSym->name().ToString()),
-      ancestorNameAttr, parentNameAttr);
-  mlir::Region &region = op.getUses();
-  mlir::Block *block = new mlir::Block();
-  region.push_back(block);
-  builder.setInsertionPointToStart(block);
-  for (const auto &stmt : mod.preservedUseStmts)
-    emitUseStmtOp(converter, builder, loc, stmt, modScope);
-  fir::FirEndOp::create(builder, loc);
-}
-
-/// Emit `fir.use_stmt` operations for USE statements that appear in the given
-/// function unit.
-static void
-emitUseStatementsFromFunit(Fortran::lower::AbstractConverter &converter,
-                           mlir::OpBuilder &builder, mlir::Location loc,
-                           const Fortran::lower::pft::FunctionLikeUnit &funit) {
-  const Fortran::semantics::Scope &scope = funit.getScope();
-  for (const auto &preservedStmt : funit.preservedUseStmts)
-    emitUseStmtOp(converter, builder, loc, preservedStmt, scope);
-}
-
-/// Record the submodule that defines a separate module procedure. Its name is
-/// mangled with the module that declares its interface, so the submodule would
-/// otherwise be lost and its debug info would point at the module instead.
-static void setDefiningSubmoduleForDebug(
-    Fortran::lower::AbstractConverter &converter, mlir::func::FuncOp func,
-    const Fortran::lower::pft::FunctionLikeUnit &funit) {
-  // This option is set whenever more than line tables are asked for, which is
-  // also when a module is described, so it stands in for full debug info here.
-  if (!converter.getLoweringOptions().getPreserveUseDebugInfo())
-    return;
-
-  const Fortran::semantics::Scope &scope = funit.getScope();
-  if (!scope.parent().IsSubmodule())
-    return;
-  const Fortran::semantics::Symbol *sym = scope.symbol();
-  if (!sym || !sym->attrs().test(Fortran::semantics::Attr::MODULE))
-    return;
-  const Fortran::semantics::Symbol *submodule = scope.parent().symbol();
-  if (!submodule)
-    return;
-
-  func->setAttr(
-      fir::getDefiningSubmoduleAttrName(),
-      mlir::StringAttr::get(func.getContext(), submodule->name().ToString()));
 }
 
 /// Helper class to generate the runtime type info global data and the
@@ -775,6 +624,10 @@ public:
     });
 
     finalizeOpenMPLowering(globalOmpRequiresSymbols);
+
+    // Keep one description for each module used or defined in the unit.
+    if (scopeConverter.hasModuleScopes())
+      scopeConverter.attachModuleScopes();
   }
 
   /// Declare a function.
@@ -1328,7 +1181,7 @@ public:
   mlir::Location
   genLocation(const Fortran::parser::CharBlock &block) override final {
     mlir::Location loc = genSourceLocation(block);
-    if (fir::LexicalScopeAttr lexicalScope = getLexicalScope())
+    if (fir::ScopeAttr lexicalScope = getLexicalScope())
       return mlir::FusedLoc::get(&getMLIRContext(), {loc}, lexicalScope);
     return loc;
   }
@@ -2162,23 +2015,22 @@ private:
   /// begins at the current statement. It lasts until the next branch or the
   /// end of the construct, and lets debug information make the names that
   /// the branch associates visible only in the branch.
-  void startLexicalScope() {
+  void startLexicalScope(llvm::ArrayRef<fir::UseAttr> uses = {}) {
     assert(!activeConstructStack.empty() && "must be inside a construct");
     ConstructContext &construct = activeConstructStack.back();
     construct.lexicalScope = {};
-    if (getLoweringOptions().getPreserveUseDebugInfo())
-      construct.lexicalScope = fir::LexicalScopeAttr::get(
-          &getMLIRContext(), genSourceLocation(currentPosition),
-          getLexicalScope());
+    if (scopeConverter.isEnabled())
+      construct.lexicalScope = scopeConverter.genConstructScope(
+          getLexicalScope(), genSourceLocation(currentPosition), uses);
   }
 
-  /// Return the lexical scope of the innermost branch being lowered, if any.
-  fir::LexicalScopeAttr getLexicalScope() {
+  /// Return the innermost active source scope.
+  fir::ScopeAttr getLexicalScope() {
     for (const ConstructContext &construct :
          llvm::reverse(activeConstructStack))
       if (construct.lexicalScope)
         return construct.lexicalScope;
-    return {};
+    return scopeConverter.getProcedureScope();
   }
 
   //===--------------------------------------------------------------------===//
@@ -4803,6 +4655,24 @@ private:
     popActiveConstruct();
   }
 
+  /// Start the lexical scope of a BLOCK construct that has its own variables
+  /// or USE statements.
+  void startBlockScope(const Fortran::parser::BlockConstruct &blockConstruct,
+                       bool hasVariables) {
+    if (!scopeConverter.isEnabled())
+      return;
+    const auto &useStmts = std::get<std::list<Fortran::lower::pft::UseStmt>>(
+        std::get<Fortran::parser::BlockSpecificationPart>(blockConstruct.t)
+            .v.t);
+    llvm::SmallVector<fir::UseAttr> uses;
+    for (const Fortran::lower::pft::UseStmt &useStmt : useStmts)
+      if (fir::UseAttr use = scopeConverter.genUseAttr(useStmt))
+        uses.push_back(use);
+    if (!hasVariables && uses.empty())
+      return;
+    startLexicalScope(uses);
+  }
+
   void genFIR(const Fortran::parser::BlockConstruct &blockConstruct) {
     Fortran::lower::pft::Evaluation &eval = getEval();
     Fortran::lower::StatementContext stmtCtx;
@@ -4822,9 +4692,11 @@ private:
         Fortran::semantics::Scope &scope =
             bridge.getSemanticsContext().FindScope(endPosition);
         scopeBlockIdMap.try_emplace(&scope, ++blockId);
+        Fortran::lower::pft::VariableList variables =
+            Fortran::lower::pft::getScopeVariableList(scope);
+        startBlockScope(blockConstruct, !variables.empty());
         Fortran::lower::AggregateStoreMap storeMap;
-        for (const Fortran::lower::pft::Variable &var :
-             Fortran::lower::pft::getScopeVariableList(scope)) {
+        for (const Fortran::lower::pft::Variable &var : variables) {
           // Do no instantiate again variables from the block host
           // that appears in specification of block variables.
           if (!var.hasSymbol() || !lookupSymbol(var.getSymbol()))
@@ -6829,9 +6701,7 @@ private:
 
     mapDummiesAndResults(funit, callee);
 
-    // Emit USE statement operations for debug info generation
-    emitUseStatementsFromFunit(*this, *builder, toLocation(), funit);
-    setDefiningSubmoduleForDebug(*this, func, funit);
+    scopeConverter.genProcedureScope(funit, func);
 
     // Map host associated symbols from parent procedure if any.
     if (funit.parentHasHostAssoc())
@@ -7134,6 +7004,7 @@ private:
     localSymbols.clear();
     blockId = 0;
     dummyArgsScope = mlir::Value{};
+    scopeConverter.endProcedure();
     resetRegisteredDummySymbols();
   }
 
@@ -7358,7 +7229,7 @@ private:
   /// declarative construct.
   void lowerModuleDeclScope(Fortran::lower::pft::ModuleLikeUnit &mod) {
     setCurrentPosition(mod.getStartingSourceLoc());
-    emitModuleDebugImports(*this, *builder, toLocation(), mod);
+    scopeConverter.genDefinedModuleScope(mod);
     auto &scopeVariableListMap =
         Fortran::lower::pft::getScopeVariableListMap(mod);
     for (const auto &var : Fortran::lower::pft::getScopeVariableList(
@@ -7558,6 +7429,12 @@ private:
   int blockId = 0;
   Fortran::lower::mangle::ScopeBlockIdMap scopeBlockIdMap;
 
+  /// Debug information scopes.
+  Fortran::lower::ScopeConverter scopeConverter{
+      *this, [this](const Fortran::parser::CharBlock &block) {
+        return genSourceLocation(block);
+      }};
+
   /// Tuple of host associated variables
   mlir::Value hostAssocTuple;
 
@@ -7680,7 +7557,7 @@ Fortran::lower::LoweringBridge::LoweringBridge(
             break;
           }
           if (!mlir::isa<mlir::UnknownLoc>(diag.getLocation()))
-            os << diag.getLocation() << ": ";
+            os << fir::getDiagnosticLocation(diag.getLocation()) << ": ";
           os << diag << '\n';
           os.flush();
           return mlir::success();
