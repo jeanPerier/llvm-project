@@ -20,6 +20,7 @@ end module
 subroutine test_module
   use somemod, only : test_var_xmod
   implicit none
+  test_var_xmod = 1.
   call test_effect_external()
 end subroutine
 ! CHECK-LABEL: Testing : "_QPtest_module"

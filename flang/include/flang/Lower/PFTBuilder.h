@@ -660,6 +660,10 @@ using VariableList = std::vector<Variable>;
 using ScopeVariableListMap =
     std::map<const Fortran::semantics::Scope *, VariableList>;
 
+/// Whether the variable's type and linkage name suffice to describe an unused
+/// USE association without materializing its storage.
+bool canDescribeImportedVariable(const semantics::Symbol &symbol);
+
 /// Find or create an ordered list of the equivalence sets and variables that
 /// appear in \p scope. The result is cached in \p map.
 const VariableList &getScopeVariableList(const Fortran::semantics::Scope &scope,
@@ -668,6 +672,12 @@ const VariableList &getScopeVariableList(const Fortran::semantics::Scope &scope,
 /// Create an ordered list of the equivalence sets and variables that appear in
 /// \p scope. The result is not cached.
 VariableList getScopeVariableList(const Fortran::semantics::Scope &scope);
+
+/// Create an ordered list of the equivalence sets and variables that appear in
+/// \p scope, the scope of the construct \p eval. Use associated variables that
+/// are not referenced in \p eval are left out. The result is not cached.
+VariableList getScopeVariableList(const Fortran::semantics::Scope &scope,
+                                  const Evaluation &eval);
 
 /// Create an ordered list of the equivalence sets and variables that \p symbol
 /// depends on. \p symbol itself will be the last variable in the list.
@@ -679,6 +689,17 @@ struct FunctionLikeUnit;
 /// used by lowering of module procedures (and their internal subprograms) to
 /// only instantiate referenced host module variables rather than all of them.
 VariableList getHostModuleVariableList(const FunctionLikeUnit &funit);
+
+/// Create an ordered list of the equivalence sets and variables that appear in
+/// the scope of \p funit. Use associated variables that are not referenced in
+/// \p funit are left out to avoid instantiating unused module variables. The
+/// result is not cached.
+VariableList getScopeVariableList(const FunctionLikeUnit &funit);
+
+/// Find or create the list of \p funit described above. The result is cached
+/// in \p map.
+const VariableList &getScopeVariableList(const FunctionLikeUnit &funit,
+                                         ScopeVariableListMap &map);
 
 void dump(VariableList &, std::string s = {}); // `s` is an optional dump label
 
@@ -937,14 +958,17 @@ ScopeVariableListMap &getScopeVariableListMap(A &node) {
 }
 
 /// Call the provided \p callBack on all symbols that are referenced inside \p
-/// funit.
+/// funit. For storage instantiation, \p skipUseDeclarations excludes USE-list
+/// names whose debug declarations can be described independently.
 void visitAllSymbols(const FunctionLikeUnit &funit,
-                     std::function<void(const semantics::Symbol &)> callBack);
+                     std::function<void(const semantics::Symbol &)> callBack,
+                     bool skipUseDeclarations = false);
 
 /// Call the provided \p callBack on all symbols that are referenced inside \p
 /// eval region.
 void visitAllSymbols(const Evaluation &eval,
-                     std::function<void(const semantics::Symbol &)> callBack);
+                     std::function<void(const semantics::Symbol &)> callBack,
+                     bool skipUseDeclarations = false);
 
 /// Return true when \p eval is an unstructured DO or IF construct that can
 /// folded into a self-contained scf.execute_region. \p semaCtx is needed to

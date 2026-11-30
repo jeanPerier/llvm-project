@@ -58,11 +58,14 @@ module {
 // CHECK-DAG: #[[LB1:.*]] = #llvm.di_lexical_block<scope = #[[SELF]], file = #{{.*}}, line = 4, column = 3>
 // CHECK-DAG: #[[LB2:.*]] = #llvm.di_lexical_block<scope = #[[LB1]], file = #{{.*}}, line = 8, column = 5>
 // CHECK-DAG: #[[A:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "a", linkageName = "_QMm2Ea"{{.*}}>
-// CHECK-DAG: #[[B:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "b", linkageName = "_QMm2Eb"{{.*}}>
+// CHECK-DAG: #llvm.di_global_variable<scope = #{{.*}}, name = "b", linkageName = "[[B_LINK:_QMm2Eb]]", file = #{{.*}}, line = 2, type = #[[B_TYPE:[a-zA-Z0-9_]+]]>
 // CHECK-DAG: #[[V:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "v", linkageName = "_QMm1Ev"{{.*}}>
 // CHECK-DAG: #[[IMP_S:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[SELF]], entity = #[[M1]], file = #{{.*}}, line = 2>
 // CHECK-DAG: #[[IMP_A:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB1]], entity = #[[A]], file = #{{.*}}, line = 5>
-// CHECK-DAG: #[[IMP_C:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB1]], entity = #[[B]], file = #{{.*}}, line = 5, name = "c">
+// The renamed external has a declaration at the USE site with b's linkage and
+// type. Its retained expression has no address.
+// CHECK-DAG: #[[C:.*]] = #llvm.di_global_variable<scope = #[[LB1]], name = "c", linkageName = "[[B_LINK]]", file = #{{.*}}, line = 5, type = #[[B_TYPE]]>
+// CHECK-DAG: #[[IMP_C:.*]] = #llvm.di_global_variable_expression<var = #[[C]]>
 // The nested whole module import also imports the variables of m1 one by one,
 // so that they hide what the outer scopes import.
 // CHECK-DAG: #[[IMP_M1:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[LB2]], entity = #[[M1]], file = #{{.*}}, line = 9>

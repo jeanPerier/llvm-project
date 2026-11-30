@@ -332,7 +332,9 @@ llvm::LogicalResult
 fir::ScopeAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
                        ScopeKind kind, mlir::StringAttr name,
                        mlir::LocationAttr, ScopeAttr parent,
-                       llvm::ArrayRef<UseAttr>) {
+                       llvm::ArrayRef<UseAttr>, mlir::DistinctAttr id) {
+  if (id && kind != ScopeKind::Construct)
+    return emitError() << "only a construct scope can have a distinct id";
   if (kind == ScopeKind::Module) {
     if (!name || name.getValue().empty())
       return emitError() << "a module scope must have a name";
@@ -361,6 +363,16 @@ std::string fir::ScopeAttr::getDebugModuleName() const {
   while (ancestor.getParent())
     ancestor = ancestor.getParent();
   return (ancestor.getName().getValue() + "." + getName().getValue()).str();
+}
+
+llvm::LogicalResult fir::ImportedVarAttr::verify(
+    llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
+    mlir::StringAttr linkageName, mlir::Type, fir::ModuleVarAttr source) {
+  if (linkageName.getValue().empty())
+    return emitError() << "an imported object must have a linkage name";
+  if (source.getType() || source.getCommon() || source.getOffset())
+    return emitError() << "an imported object must describe its whole storage";
+  return mlir::success();
 }
 
 llvm::LogicalResult fir::ModuleVarAttr::verify(

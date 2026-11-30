@@ -104,14 +104,13 @@ end subroutine
 ! FIR: hlfir.declare %{{.*}} uniq_name("_QFblocksEx") : {{.*}} loc(#[[X:loc[0-9]*]])
 ! FIR: hlfir.declare %{{.*}} uniq_name("_QFblocksB1Ex") : {{.*}} loc(#[[B1X:loc[0-9]*]])
 
-! The compilation unit lists the imported modules. A module read from a module
-! file has no USE statements. A USE names the declaring module of an entity
-! that the used module re-exports.
-! FIR-DAG: #scope_mod_pa = #fir.scope<module "pa", #{{loc[0-9]*}}>
+! An imported module records the public aliases of objects described in this
+! unit. A USE names the declaring module of a re-exported object.
+! FIR-DAG: #scope_mod_pa = #fir.scope<module "pa", uses = [#fir.use<"pm", only [<"pa_ren" -> "other">, <"used_var">], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 ! FIR-DAG: #[[BLOCKS:scope[0-9]*]] = #fir.scope<procedure "blocks", uses = [#fir.use<"ancestor", #{{.*}}>], #{{.*}}>
 ! FIR-DAG: #fir.scope<procedure "onlys", uses = [#fir.use<"pm", only [<"used_var">], #{{.*}}>, #fir.use<"pm", only [<"ren" -> "other">], #{{.*}}>], #{{.*}}>
 ! FIR-DAG: #fir.scope<procedure "viapa", uses = [#fir.use<"pa", #{{.*}}>], #{{.*}}>
-! FIR-DAG: #scope_mod_facade = #fir.scope<module "facade", #{{loc[0-9]*}}>
+! FIR-DAG: #scope_mod_facade = #fir.scope<module "facade", uses = [#fir.use<"pm", only [<"a" -> "other">, <"b" -> "other">, <"t" -> "used_var">], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 ! FIR-DAG: #fir.scope<procedure "layered", uses = [#fir.use<"facade", [<"c" -> "a" from "pm" named "other">], #{{loc[0-9]*}}>, #fir.use<"facade", [<"d" -> "t" from "pm" named "used_var">], #{{loc[0-9]*}}>, #fir.use<"facade", only [<"a" from "pm" named "other">], #{{loc[0-9]*}}>]
 ! FIR-DAG: #[[B1:scope[0-9]*]] = #fir.scope<construct, parent = #[[BLOCKS]], uses = [#fir.use<"first", only [<"item">, <"first_unused">], #{{.*}}>], #{{.*}}>
 ! FIR-DAG: #[[B1X]] = loc(fused<#[[B1]]>[#{{.*}}])
@@ -151,25 +150,34 @@ end subroutine
 ! CHECK-DAG: ![[ONLYS_SP:.*]] = distinct !DISubprogram(name: "onlys", {{.*}}retainedNodes: ![[ONLYS_NODES:[0-9]+]]
 ! CHECK-DAG: ![[ONLYS_NODES]] = !{![[IMP_USED:[0-9]+]], ![[IMP_REN:[0-9]+]]}
 ! CHECK-DAG: ![[IMP_USED]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[ONLYS_SP]], entity: ![[USED]], file: !{{.*}}, line: 20)
-! CHECK-DAG: ![[IMP_REN]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "ren", scope: ![[ONLYS_SP]], entity: ![[OTHER]], file: !{{.*}}, line: 21)
+! CHECK-DAG: ![[IMP_REN]] = !DIGlobalVariableExpression(var: ![[REN:[0-9]+]],
+! CHECK-DAG: ![[REN]] = distinct !DIGlobalVariable(name: "ren", linkageName: "_QMpmEother", scope: ![[ONLYS_SP]], file: !{{[0-9]+}}, line: 21, {{.*}}isDefinition: false)
 
-! "use pa" imports module pa. What pa re-exports from pm is not imported, since
-! this unit reads pa from a module file and does not know its USE statements.
+! The module file supplies pa's re-exported names and their ultimate objects.
 ! CHECK-DAG: ![[VIAPA_SP:.*]] = distinct !DISubprogram(name: "viapa", {{.*}}retainedNodes: ![[VIAPA_NODES:[0-9]+]]
-! CHECK-DAG: ![[VIAPA_NODES]] = !{![[IMP_PA:[0-9]+]]}
+! CHECK-DAG: ![[VIAPA_NODES]] = !{![[IMP_PA:[0-9]+]], ![[PA_REN:[0-9]+]], ![[PA_USED:[0-9]+]]}
 ! CHECK-DAG: ![[IMP_PA]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[VIAPA_SP]], entity: ![[PA_MOD]], file: !{{.*}}, line: 26)
+! CHECK-DAG: ![[PA_REN]] = !DIGlobalVariableExpression(var: ![[PA_VIEW:[0-9]+]],
+! CHECK-DAG: ![[PA_VIEW]] = distinct !DIGlobalVariable(name: "pa_ren", linkageName: "_QMpmEother", scope: ![[VIAPA_SP]],
+! CHECK-DAG: ![[PA_USED]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[VIAPA_SP]], entity: ![[USED]],
 
 ! The renames and the ONLY list resolve the re-exports of facade to pm.
 ! A second unrestricted USE renames t, and an explicit ONLY restores a. The
-! other binding b of the same object is not imported, for the same reason as
-! the re-exports of pa.
+! other binding b of the same object remains visible.
 ! CHECK-DAG: ![[LAYER:[0-9]+]] = distinct !DISubprogram(name: "layered", {{.*}}retainedNodes: ![[NODES:[0-9]+]]
-! CHECK-DAG: ![[NODES]] = !{![[MOD:[0-9]+]], ![[A:[0-9]+]]}
+! CHECK-DAG: ![[NODES]] = !{![[MOD:[0-9]+]], ![[A:[0-9]+]], ![[B:[0-9]+]], ![[CV:[0-9]+]], ![[DV:[0-9]+]]}
 ! CHECK-DAG: ![[MOD]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[LAYER]], {{.*}}elements: ![[RENAMES:[0-9]+]])
 ! CHECK-DAG: ![[RENAMES]] = !{![[C:[0-9]+]], ![[D:[0-9]+]]}
 ! CHECK-DAG: ![[C]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "c", scope: ![[LAYER]], entity: ![[OTHER]], file: !{{.*}}, line: 31)
 ! CHECK-DAG: ![[D]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "d", scope: ![[LAYER]], entity: ![[USED]], file: !{{.*}}, line: 32)
-! CHECK-DAG: ![[A]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "a", scope: ![[LAYER]], entity: ![[OTHER]], file: !{{.*}}, line: 33)
+! CHECK-DAG: ![[A]] = !DIGlobalVariableExpression(var: ![[AVAR:[0-9]+]],
+! CHECK-DAG: ![[AVAR]] = distinct !DIGlobalVariable(name: "a", linkageName: "_QMpmEother", scope: ![[LAYER]], file: !{{.*}}, line: 33,
+! CHECK-DAG: ![[B]] = !DIGlobalVariableExpression(var: ![[BVAR:[0-9]+]],
+! CHECK-DAG: ![[BVAR]] = distinct !DIGlobalVariable(name: "b", linkageName: "_QMpmEother", scope: ![[LAYER]], file: !{{.*}}, line: 31,
+! CHECK-DAG: ![[CV]] = !DIGlobalVariableExpression(var: ![[CVAR:[0-9]+]],
+! CHECK-DAG: ![[CVAR]] = distinct !DIGlobalVariable(name: "c", linkageName: "_QMpmEother", scope: ![[LAYER]],
+! CHECK-DAG: ![[DV]] = !DIGlobalVariableExpression(var: ![[DVAR:[0-9]+]],
+! CHECK-DAG: ![[DVAR]] = distinct !DIGlobalVariable(name: "d", linkageName: "_QMpmEused_var", scope: ![[LAYER]],
 
 ! The whole-module import excludes the renamed variable in either statement
 ! order, including when the rename comes from an ONLY list.

@@ -306,6 +306,21 @@ def fir_ModuleVarAttr : fir_Attr<"ModuleVar"> {
   let genVerifyDecl = 1;
 }
 
+def fir_ImportedVarAttr : fir_Attr<"ImportedVar"> {
+  let mnemonic = "imported_var";
+  let summary = "Declaration of an imported object with no storage in this unit";
+  let description = [{
+    An explicitly named USE association can refer to a variable whose storage
+    is absent from FIR. The compilation unit location carries its linkage name,
+    FIR type and source description so debug imports can refer to a declaration
+    without creating a symbol reference or an external global.
+  }];
+  let parameters = (ins "mlir::StringAttr":$linkageName, "mlir::Type":$type,
+                        "::fir::ModuleVarAttr":$source);
+  let assemblyFormat = "`<` $linkageName `,` $type `,` $source `>`";
+  let genVerifyDecl = 1;
+}
+
 def fir_ScopeAttr : fir_Attr<"Scope",
     [DeclareAttrInterfaceMethods<OpAsmAttrInterface, ["getAlias"]>]> {
   let mnemonic = "scope";
@@ -318,13 +333,17 @@ def fir_ScopeAttr : fir_Attr<"Scope",
     goes away with the rest of the debug information:
 
     The procedure and construct scopes of executable code are fused into
-    its locations. The compilation unit lists module scopes. A module read
-    from a module file has an unknown opening location and no USE
-    statements. USE statements refer to modules by Fortran name, so a chain
-    of USE statements does not nest module scopes.
+    its locations. The compilation unit lists module scopes and declaration-only
+    imported objects. A module read from a module file has an unknown opening
+    location. Its USE entries can describe public aliases of an imported
+    object whose storage is absent from this unit. USE entries refer to
+    modules by Fortran name, so a chain of USE statements does not nest
+    module scopes.
 
     `parent` is the lexical host, or the parent of a submodule. `uses`
-    records the USE statements written in the scope.
+    records the USE statements written in the scope. An optional distinct
+    `id` distinguishes constructs at the same source position, e.g. two
+    sibling BLOCK constructs expanded by one preprocessor macro.
 
     ```
     #scope_mod_m = #fir.scope<module "m", loc("a.f90":1:1)>
@@ -339,10 +358,11 @@ def fir_ScopeAttr : fir_Attr<"Scope",
       fir_OptionalStringParameter<>:$name,
       "mlir::LocationAttr":$loc,
       OptionalParameter<"::fir::ScopeAttr">:$parent,
-      OptionalArrayRefParameter<"::fir::UseAttr">:$uses);
+      OptionalArrayRefParameter<"::fir::UseAttr">:$uses,
+      OptionalParameter<"mlir::DistinctAttr">:$id);
   let assemblyFormat = [{
     `<` $kind ($name^)? `,` (`parent` `=` qualified($parent)^ `,`)?
-    (`uses` `=` `[` qualified($uses)^ `]` `,`)? $loc `>`
+    (`uses` `=` `[` qualified($uses)^ `]` `,`)? (`id` `=` $id^ `,`)? $loc `>`
   }];
   let genVerifyDecl = 1;
   let extraClassDeclaration = [{

@@ -82,3 +82,18 @@ func.func private @g() attributes {var = #fir.module_var<"m", "x", offset 4, loc
 
 // expected-error@+1 {{'fir.global' op attribute 'module_vars' failed to satisfy constraint: module variable array}}
 fir.global @x <{module_vars = [#fir.scope<module "m", loc(unknown)>]}> : i32
+
+// -----
+
+// expected-error@+1 {{only a construct scope can have a distinct id}}
+func.func private @f() attributes {s = #fir.scope<procedure "f", id = distinct[0]<>, loc(unknown)>}
+
+// -----
+
+// expected-error@+1 {{an imported object must have a linkage name}}
+func.func private @f() attributes {v = #fir.imported_var<"", i32, <"m", "x", loc(unknown)>>}
+
+// -----
+
+// expected-error@+1 {{an imported object must describe its whole storage}}
+func.func private @f() attributes {v = #fir.imported_var<"blk_", i32, <"m", "x", type i32, common "blk", loc(unknown)>>}

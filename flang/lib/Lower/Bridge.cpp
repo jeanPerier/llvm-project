@@ -78,6 +78,7 @@
 #include "mlir/Parser/Parser.h"
 #include "mlir/Support/StateStack.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Assumptions.h"
@@ -284,26 +285,31 @@ genUseEntityAttr(mlir::MLIRContext *context, mlir::StringAttr usedModule,
            : mlir::StringAttr{});
 }
 
-static fir::UseAttr
-genUseAttr(mlir::MLIRContext *context, const Fortran::parser::UseStmt &useStmt,
-           mlir::StringAttr usedModule, mlir::Location loc,
-           const Fortran::semantics::Scope *modScope = nullptr,
-           llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *>
-               *expandedWholeUses = nullptr) {
+static fir::UseAttr genUseAttr(
+    mlir::MLIRContext *context, const Fortran::parser::UseStmt &useStmt,
+    mlir::StringAttr usedModule, mlir::Location loc,
+    llvm::SmallPtrSetImpl<const Fortran::semantics::Symbol *> &namedImports,
+    const Fortran::semantics::Scope *modScope = nullptr,
+    llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *>
+        *expandedWholeUses = nullptr) {
   llvm::SmallVector<fir::UseEntityAttr> entities;
   auto addEntity = [&](const Fortran::parser::Name &localName,
                        const Fortran::parser::Name &useName) {
-    if (!localName.symbol ||
+    if (!localName.symbol || !useName.symbol ||
         (modScope &&
          localName.symbol->attrs().test(Fortran::semantics::Attr::PRIVATE)))
       return;
+    // The local name can be ambiguous. The use-name still identifies the
+    // particular object imported by this statement.
     const Fortran::semantics::Symbol &ultimate =
-        getDebugDataSymbol(localName.symbol->GetUltimate());
+        getDebugDataSymbol(useName.symbol->GetUltimate());
     if (const Fortran::semantics::Symbol *module =
-            getModuleOfDataObject(ultimate))
+            getModuleOfDataObject(ultimate)) {
+      namedImports.insert(&ultimate);
       entities.push_back(
           genUseEntityAttr(context, usedModule, toStringRef(localName.source),
                            toStringRef(useName.source), ultimate, *module));
+    }
   };
   auto addRename = [&](const Fortran::parser::Rename &rename) {
     if (const auto *names =
@@ -793,10 +799,9 @@ public:
 
     // Keep one description for each module used or defined in the unit.
     if (!moduleScopes.empty()) {
-      createBuilderOutsideOfFuncOpAndDo([&]() { attachModuleVariableInfo(); });
       llvm::SmallVector<mlir::Attribute> scopes;
-      for (auto &entry : moduleScopes)
-        scopes.push_back(entry.second);
+      createBuilderOutsideOfFuncOpAndDo(
+          [&]() { attachModuleVariableInfo(scopes); });
       mlir::ModuleOp module = getModuleOp();
       module->setLoc(
           mlir::FusedLoc::get(&getMLIRContext(), {module.getLoc()},
@@ -2197,9 +2202,15 @@ private:
     construct.lexicalScope = {};
     if (getLoweringOptions().getPreserveUseDebugInfo()) {
       fir::ScopeAttr parent = getLexicalScope();
-      construct.lexicalScope = fir::ScopeAttr::get(
-          &getMLIRContext(), fir::ScopeKind::Construct, mlir::StringAttr{},
-          genSourceLocation(currentPosition), parent, uses);
+      mlir::Location loc = genSourceLocation(currentPosition);
+      mlir::DistinctAttr id;
+      // A macro invocation can expand several sibling constructs at the same
+      // file, line and column.
+      if (!constructPositions.insert({parent, loc}).second)
+        id = mlir::DistinctAttr::create(builder->getUnitAttr());
+      construct.lexicalScope =
+          fir::ScopeAttr::get(&getMLIRContext(), fir::ScopeKind::Construct,
+                              mlir::StringAttr{}, loc, parent, uses, id);
     }
   }
 
@@ -2229,8 +2240,8 @@ private:
             : mlir::StringAttr::get(context,
                                     toStringRef(stmt.moduleName.source));
     return ::genUseAttr(context, stmt, usedModule,
-                        genSourceLocation(useStmt.source), modScope,
-                        expandedWholeUses);
+                        genSourceLocation(useStmt.source), namedImports,
+                        modScope, expandedWholeUses);
   }
 
   llvm::SmallVector<fir::UseAttr>
@@ -2257,21 +2268,64 @@ private:
 
   /// Describe module objects on the global that supplies their storage. The
   /// same COMMON global can hold members from more than one module.
-  void attachModuleVariableInfo() {
+  void
+  attachModuleVariableInfo(llvm::SmallVectorImpl<mlir::Attribute> &scopes) {
     // The member types are only translated for debug information, so they must
     // not add runtime type information to the program.
     llvm::SaveAndRestore describing(describingModuleVariables, true);
     llvm::DenseMap<fir::GlobalOp, llvm::SmallVector<mlir::Attribute>> members;
+    llvm::SmallVector<mlir::Attribute> declarations;
+    llvm::SmallPtrSet<const Fortran::semantics::Symbol *, 8> describedImports;
     for (auto &[scope, module] : moduleScopes)
-      collectModuleVariables(*scope, module, members);
+      collectModuleVariables(*scope, module, members, declarations,
+                             describedImports);
     for (auto &[global, variables] : members)
       global.setModuleVarsAttr(builder->getArrayAttr(variables));
+    for (auto &[scope, module] : moduleScopes) {
+      // A module file contains the names it exports, even when it contains
+      // no source USE statements. Preserve all public aliases of a described
+      // object: renaming one of them must leave its siblings accessible.
+      if (describedImports.empty() ||
+          !mlir::isa<mlir::UnknownLoc>(module.getLoc())) {
+        scopes.push_back(module);
+        continue;
+      }
+      llvm::MapVector<mlir::StringAttr, llvm::SmallVector<fir::UseEntityAttr>>
+          reexports;
+      for (const auto &[local, entry] : *scope) {
+        const auto &ultimate = getDebugDataSymbol(entry->GetUltimate());
+        if (!describedImports.contains(&ultimate) ||
+            &ultimate.owner() == scope ||
+            entry->attrs().test(Fortran::semantics::Attr::PRIVATE))
+          continue;
+        auto from = getDebugModuleNameAttr(&getMLIRContext(),
+                                           *ultimate.owner().symbol());
+        reexports[from].push_back(
+            genUseEntityAttr(&getMLIRContext(), from, toStringRef(local),
+                             toStringRef(ultimate.name()), ultimate,
+                             *ultimate.owner().symbol()));
+      }
+      llvm::SmallVector<fir::UseAttr> uses;
+      for (const auto &[from, names] : reexports)
+        uses.push_back(fir::UseAttr::get(&getMLIRContext(), from, /*only=*/true,
+                                         names, module.getLoc()));
+      scopes.push_back(
+          uses.empty()
+              ? module
+              : fir::ScopeAttr::get(&getMLIRContext(), module.getKind(),
+                                    module.getName(), module.getLoc(),
+                                    module.getParent(), uses, module.getId()));
+    }
+    llvm::append_range(scopes, declarations);
   }
 
   void collectModuleVariables(
       const Fortran::semantics::Scope &scope, fir::ScopeAttr module,
       llvm::DenseMap<fir::GlobalOp, llvm::SmallVector<mlir::Attribute>>
-          &members) {
+          &members,
+      llvm::SmallVectorImpl<mlir::Attribute> &declarations,
+      llvm::SmallPtrSetImpl<const Fortran::semantics::Symbol *>
+          &describedImports) {
     auto moduleName = builder->getStringAttr(module.getDebugModuleName());
     bool isDefined = !mlir::isa<mlir::UnknownLoc>(module.getLoc());
     // The variable after which the storage of each EQUIVALENCE'd variable is
@@ -2316,9 +2370,11 @@ private:
                  iter != equivalences.end()) {
         std::tie(storage, offset) = iter->second;
       }
-      fir::GlobalOp global =
-          builder->getNamedGlobal(mangleName(storage ? *storage : *symbol));
-      if (!global)
+      std::string linkageName = mangleName(storage ? *storage : *symbol);
+      fir::GlobalOp global = builder->getNamedGlobal(linkageName);
+      if (!global &&
+          !(namedImports.contains(symbol) &&
+            Fortran::lower::pft::canDescribeImportedVariable(*symbol)))
         continue;
 
       llvm::SmallVector<int64_t> lbounds;
@@ -2340,14 +2396,22 @@ private:
         }
       if (!hasNonDefaultLbounds)
         lbounds.clear();
-      members[global].push_back(fir::ModuleVarAttr::get(
+      auto source = fir::ModuleVarAttr::get(
           &getMLIRContext(), moduleName,
           builder->getStringAttr(toStringRef(name)),
           symbol->attrs().test(Fortran::semantics::Attr::PRIVATE),
           storage ? genType(*symbol) : mlir::Type{}, common,
           static_cast<int64_t>(offset), lbounds,
           isDefined ? genSourceLocation(symbol->name())
-                    : mlir::UnknownLoc::get(&getMLIRContext())));
+                    : mlir::UnknownLoc::get(&getMLIRContext()));
+      if (!isDefined)
+        describedImports.insert(symbol);
+      if (global)
+        members[global].push_back(source);
+      else
+        declarations.push_back(fir::ImportedVarAttr::get(
+            &getMLIRContext(), builder->getStringAttr(linkageName),
+            genType(*symbol), source));
     }
   }
 
@@ -2363,6 +2427,20 @@ private:
     // Describe the modules that declare the objects this one obtains by use
     // association, so that their storage describes them too.
     for (const auto &[name, sym] : scope) {
+      // A whole USE may reach distinct objects with the same local name. If
+      // only the object defined here has a declaration, a debugger reports
+      // that object as the unique match. Describe the other candidates too.
+      if (!sym->attrs().test(Fortran::semantics::Attr::PRIVATE))
+        if (const auto *ambiguous =
+                sym->detailsIf<Fortran::semantics::UseErrorDetails>())
+          for (const auto &occurrence : ambiguous->occurrences()) {
+            const auto &target =
+                getDebugDataSymbol(occurrence.second->GetUltimate());
+            if (getModuleOfDataObject(target)) {
+              getModuleScope(target.owner());
+              namedImports.insert(&target);
+            }
+          }
       const auto &ultimate = getDebugDataSymbol(sym->GetUltimate());
       if (&ultimate.owner() != &scope && getModuleOfDataObject(ultimate))
         getModuleScope(ultimate.owner());
@@ -2370,7 +2448,7 @@ private:
     mlir::MLIRContext *context = &getMLIRContext();
     return fir::ScopeAttr::get(context, fir::ScopeKind::Module,
                                getDebugModuleNameAttr(context, symbol), loc,
-                               parent, uses);
+                               parent, uses, mlir::DistinctAttr{});
   }
 
   /// Describe a module defined in this unit for the debug information.
@@ -2403,10 +2481,10 @@ private:
       mlir::StringAttr name;
       if (const Fortran::semantics::Symbol *symbol = scope.symbol())
         name = mlir::StringAttr::get(context, toStringRef(symbol->name()));
-      procedureScope =
-          fir::ScopeAttr::get(context, fir::ScopeKind::Procedure, name,
-                              genSourceLocation(funit.getStartingSourceLoc()),
-                              parent, genUseAttrs(funit.useStmts));
+      procedureScope = fir::ScopeAttr::get(
+          context, fir::ScopeKind::Procedure, name,
+          genSourceLocation(funit.getStartingSourceLoc()), parent,
+          genUseAttrs(funit.useStmts), mlir::DistinctAttr{});
       procedureScopes[&scope] = procedureScope;
     }
     func->setLoc(mlir::FusedLoc::get(&getMLIRContext(), {func.getLoc()},
@@ -5073,7 +5151,7 @@ private:
             bridge.getSemanticsContext().FindScope(endPosition);
         scopeBlockIdMap.try_emplace(&scope, ++blockId);
         Fortran::lower::pft::VariableList variables =
-            Fortran::lower::pft::getScopeVariableList(scope);
+            Fortran::lower::pft::getScopeVariableList(scope, eval);
         startBlockScope(blockConstruct, !variables.empty());
         Fortran::lower::AggregateStoreMap storeMap;
         for (const Fortran::lower::pft::Variable &var : variables) {
@@ -7117,7 +7195,8 @@ private:
            Fortran::lower::pft::getHostModuleVariableList(funit))
         instantiateVar(var, storeMap);
 
-    // Map function equivalences and variables.
+    // Map function equivalences and variables. Use associated variables that
+    // are not referenced in the function-like unit are not instantiated.
     mlir::Value primaryFuncResultStorage;
     {
       // Reuse the host list to avoid repeating dependency analysis.
@@ -7125,9 +7204,9 @@ private:
       const Fortran::lower::pft::VariableList *variables;
       if (funit.getHostAssoc().hasGlobalAssociations()) {
         variables = &Fortran::lower::pft::getScopeVariableList(
-            scope, Fortran::lower::pft::getScopeVariableListMap(funit));
+            funit, Fortran::lower::pft::getScopeVariableListMap(funit));
       } else {
-        localVariables = Fortran::lower::pft::getScopeVariableList(scope);
+        localVariables = Fortran::lower::pft::getScopeVariableList(funit);
         variables = &localVariables;
       }
       for (const Fortran::lower::pft::Variable &var : *variables) {
@@ -7819,9 +7898,13 @@ private:
 
   /// Whether module variables are being described on their storage.
   bool describingModuleVariables = false;
+  /// Targets requiring declarations for explicit or ambiguous associations.
+  llvm::SmallPtrSet<const Fortran::semantics::Symbol *, 16> namedImports;
 
   /// Debug information scope of the procedure being lowered.
   fir::ScopeAttr procedureScope;
+  llvm::DenseSet<std::pair<fir::ScopeAttr, mlir::LocationAttr>>
+      constructPositions;
 
   /// Tuple of host associated variables
   mlir::Value hostAssocTuple;

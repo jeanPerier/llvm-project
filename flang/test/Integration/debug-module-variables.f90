@@ -58,7 +58,7 @@
 ! MAIN-FIR-DAG: #fir.module_var<"mv", "e2", type !fir.array<4xi32>, #{{loc[0-9]*}}>
 ! MAIN-FIR: {{^}}} loc(#[[MAIN_MOD_LOC:loc[0-9]*]])
 ! MAIN-FIR-DAG: #[[MAIN_MOD_LOC]] = loc(fused<[#scope_mod_mv, #scope_mod_top]>[
-! MAIN-FIR-DAG: #scope_mod_top = #fir.scope<module "top", #{{loc[0-9]*}}>
+! MAIN-FIR-DAG: #scope_mod_top = #fir.scope<module "top", uses = [#fir.use<"mv", only [<"e2">], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 ! MAIN-FIR-DAG: #fir.scope<procedure "s", uses = [#fir.use<"top", only [<"e2" from "mv">], #{{loc[0-9]*}}>, #fir.use<"mv", only [<"x">, <"b">], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 
 ! The storage of the EQUIVALENCE is not described as the variable it is named

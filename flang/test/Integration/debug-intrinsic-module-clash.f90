@@ -38,10 +38,12 @@
 ! Separate-TU consumer importing both the user .mod and the intrinsic module.
 ! SEP-DAG: ![[SEP_USER_MOD:[0-9]+]] = !DIModule(scope: null, name: "iso_c_binding", isDecl: true)
 ! SEP-DAG: ![[SEP_INTR_MOD:[0-9]+]] = !DIModule(scope: null, name: "__fortran_intrinsic__iso_c_binding", isDecl: true)
-! SEP-DAG: ![[SEP_USER_CINT:[0-9]+]] = distinct !DIGlobalVariable(name: "c_int", linkageName: "_QMiso_c_bindingEc_int", scope: ![[SEP_USER_MOD]],
+! SEP-DAG: !{{[0-9]+}} = distinct !DIGlobalVariable(name: "c_int", linkageName: "_QMiso_c_bindingEc_int", scope: ![[SEP_USER_MOD]],
 ! SEP-DAG: ![[SEP_INTR_CINT:[0-9]+]] = distinct !DIGlobalVariable(name: "c_int", linkageName: "_QM__fortran_intrinsic__iso_c_bindingECc_int", scope: ![[SEP_INTR_MOD]],
-! SEP-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "uk", scope: !{{[0-9]+}}, entity: ![[SEP_USER_CINT]],
-! SEP-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "ik", scope: !{{[0-9]+}}, entity: ![[SEP_INTR_CINT]],
+! SEP-DAG: ![[SEP_SP:[0-9]+]] = distinct !DISubprogram(name: "sep_both",
+! SEP-DAG: distinct !DIGlobalVariable(name: "uk", linkageName: "_QMiso_c_bindingEc_int", scope: ![[SEP_SP]], {{.*}}isDefinition: false)
+! SEP-DAG: ![[SEP_BLOCK:[0-9]+]] = distinct !DILexicalBlock(scope: ![[SEP_SP]],
+! SEP-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "ik", scope: ![[SEP_BLOCK]], entity: ![[SEP_INTR_CINT]],
 
 !--- same-tu.f90
 module mod_helper
