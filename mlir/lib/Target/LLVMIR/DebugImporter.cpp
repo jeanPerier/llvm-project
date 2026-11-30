@@ -180,7 +180,8 @@ DILexicalBlockAttr DebugImporter::translateImpl(llvm::DILexicalBlock *node) {
   if (node->getScope() && !scope)
     return nullptr;
   return DILexicalBlockAttr::get(context, scope, translate(node->getFile()),
-                                 node->getLine(), node->getColumn());
+                                 node->getLine(), node->getColumn(),
+                                 getOrCreateDistinctID(node));
 }
 
 DILexicalBlockFileAttr
@@ -200,7 +201,7 @@ DebugImporter::translateImpl(llvm::DIGlobalVariable *node) {
   auto convertToStringAttr = [&](StringRef name) -> StringAttr {
     if (name.empty())
       return {};
-    return StringAttr::get(context, node->getName());
+    return StringAttr::get(context, name);
   };
   return DIGlobalVariableAttr::get(
       context, translate(node->getScope()),

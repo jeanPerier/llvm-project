@@ -34,6 +34,13 @@ public:
   /// Adds the necessary module flags to the module, if not yet present.
   void addModuleFlagsIfNotPresent();
 
+  /// Record a global whose storage is defined here but whose source module
+  /// has no compile unit. Resolve its ownership after translating all scopes.
+  void addExternalModuleGlobal(llvm::DIGlobalVariableExpression *expr) {
+    externalModuleGlobals.push_back(expr);
+  }
+  void finalizeExternalModuleGlobals();
+
   /// Translate the given location to an llvm debug location.
   llvm::DILocation *translateLoc(Location loc, llvm::DILocalScope *scope);
 
@@ -145,6 +152,8 @@ private:
   /// TODO: Change this to DenseMap<Identifier, ...> when we can
   /// access the Identifier filename in FileLineColLoc.
   llvm::StringMap<llvm::DIFile *> fileMap;
+
+  SmallVector<llvm::DIGlobalVariableExpression *> externalModuleGlobals;
 
   /// A string containing the current working directory of the compiler.
   SmallString<256> currentWorkingDir;

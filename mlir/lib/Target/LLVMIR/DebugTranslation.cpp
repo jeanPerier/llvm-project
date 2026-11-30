@@ -58,6 +58,22 @@ void DebugTranslation::addModuleFlagsIfNotPresent() {
   }
 }
 
+void DebugTranslation::finalizeExternalModuleGlobals() {
+  if (externalModuleGlobals.empty())
+    return;
+  // Function bodies can introduce additional compile units via inlined
+  // locations. An external DIModule only has an unambiguous owner if there
+  // is exactly one unit in the completed module.
+  llvm::NamedMDNode *units = llvmModule.getNamedMetadata("llvm.dbg.cu");
+  if (!units || units->getNumOperands() != 1)
+    return;
+  auto *unit = cast<llvm::DICompileUnit>(units->getOperand(0));
+  SmallVector<llvm::Metadata *> globals;
+  llvm::append_range(globals, unit->getGlobalVariables());
+  llvm::append_range(globals, externalModuleGlobals);
+  unit->replaceGlobalVariables(llvm::MDTuple::get(llvmCtx, globals));
+}
+
 /// Translate the debug information for the given function.
 void DebugTranslation::translate(LLVMFuncOp func, llvm::Function &llvmFunc) {
   if (!debugEmissionIsEnabled)
@@ -319,9 +335,18 @@ llvm::DILabel *DebugTranslation::translateImpl(DILabelAttr attr) {
 }
 
 llvm::DILexicalBlock *DebugTranslation::translateImpl(DILexicalBlockAttr attr) {
-  return llvm::DILexicalBlock::getDistinct(llvmCtx, translate(attr.getScope()),
-                                           translate(attr.getFile()),
-                                           attr.getLine(), attr.getColumn());
+  // Translating the parent subprogram may visit this same block through
+  // a retained imported entity, with a recursive reference to the parent.
+  llvm::DIScope *scope = translate(attr.getScope());
+  if (auto id = attr.getId())
+    if (auto it = distinctAttrToNode.find(id); it != distinctAttrToNode.end())
+      return cast<llvm::DILexicalBlock>(it->second);
+  auto *block = llvm::DILexicalBlock::getDistinct(
+      llvmCtx, scope, translate(attr.getFile()), attr.getLine(),
+      attr.getColumn());
+  if (auto id = attr.getId())
+    distinctAttrToNode.try_emplace(id, block);
+  return block;
 }
 
 llvm::DILexicalBlockFile *
