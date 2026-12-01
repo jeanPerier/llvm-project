@@ -40,8 +40,8 @@ func.func private @g() attributes {use = #fir.use<"m", only loc(unknown)>}
 
 // -----
 
-// expected-error@+1 {{an entity in a USE statement without ONLY must be renamed}}
-func.func private @g() attributes {use = #fir.use<"m", [<"x">], loc(unknown)>}
+// expected-error@+1 {{only a whole-module USE has a default accessibility}}
+func.func private @g() attributes {use = #fir.use<"m", private, only [<"x">], loc(unknown)>}
 
 // -----
 

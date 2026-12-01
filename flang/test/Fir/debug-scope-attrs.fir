@@ -24,7 +24,7 @@
 // CHECK: } loc(#[[MODULE:.*]])
 
 // CHECK-DAG: #scope_mod_p = #fir.scope<module "p", #{{.*}}>
-// CHECK-DAG: #scope_mod_n = #fir.scope<module "n", uses = [#fir.use<"p", only [<"x">], #{{.*}}>], #{{.*}}>
+// CHECK-DAG: #scope_mod_n = #fir.scope<module "n", uses = [#fir.use<"p", private, [<"x">, <"e" -> "x" private>], #{{.*}}>], #{{.*}}>
 // CHECK-DAG: #scope_mod_o = #fir.scope<module "o", uses = [#fir.use<"p", only [<"d">], #{{.*}}>], #{{.*}}>
 // CHECK-DAG: #scope_mod_m = #fir.scope<module "m", uses = [#fir.use<"n", #{{.*}}>, #fir.use<"o", [<"a" -> "b">, <"c" -> "d" from "p">], #{{.*}}>], #{{.*}}>
 // CHECK-DAG: #scope_mod_s = #fir.scope<module "s", parent = #scope_mod_m, #{{.*}}>
@@ -37,7 +37,7 @@
 // CHECK-DAG: #[[MODULE]] = loc(fused<[#scope_mod_p, #scope_mod_n, #scope_mod_o, #scope_mod_m, #scope_mod_s]>[
 
 #p = #fir.scope<module "p", loc(unknown)>
-#n = #fir.scope<module "n", uses = [#fir.use<"p", only [<"x">], loc(unknown)>], loc(unknown)>
+#n = #fir.scope<module "n", uses = [#fir.use<"p", private, [<"x">, <"e" -> "x" private>], loc(unknown)>], loc(unknown)>
 #o = #fir.scope<module "o", uses = [#fir.use<"p", only [<"d">], loc(unknown)>], loc(unknown)>
 #m = #fir.scope<module "m", uses = [#fir.use<"n", loc("test.f90":2:3)>, #fir.use<"o", [<"a" -> "b">, <"c" -> "d" from "p">], loc("test.f90":3:3)>], loc("test.f90":1:1)>
 #s = #fir.scope<module "s", parent = #m, loc("test.f90":10:1)>

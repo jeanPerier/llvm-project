@@ -362,23 +362,34 @@ def fir_UseEntityAttr : fir_Attr<"UseEntity"> {
     `local_name` and `name` are the local-name and the use-name. Equal
     names are spelled once. When the used module obtains the entity by use
     association, `from` names the module that declares it, and `named` its
-    name there if it differs from the use-name.
+    name there if it differs from the use-name. In a module, `private`
+    marks a local name that is not accessible by use association.
 
     ```
     #fir.use_entity<"x">                              // x
     #fir.use_entity<"y" -> "z">                       // y => z
     #fir.use_entity<"y" -> "z" from "m1">             // y => z, z is m1's z
     #fir.use_entity<"y" -> "z" from "m1" named "w">   // y => z, z is m1's w
+    #fir.use_entity<"x" private>                      // x, private :: x
     ```
   }];
   let parameters = (ins "mlir::StringAttr":$local_name,
                         OptionalParameter<"mlir::StringAttr">:$name,
                         OptionalParameter<"mlir::StringAttr">:$module,
-                        OptionalParameter<"mlir::StringAttr">:$declared_name);
+                        OptionalParameter<"mlir::StringAttr">:$declared_name,
+                        fir_KeywordFlagParameter<"private">:$isPrivate);
   let assemblyFormat = [{
     `<` $local_name (`->` $name^)? (`from` $module^)?
-    (`named` $declared_name^)? `>`
+    (`named` $declared_name^)? ($isPrivate^)? `>`
   }];
+  let builders = [
+    AttrBuilder<(ins "mlir::StringAttr":$local_name, "mlir::StringAttr":$name,
+                     "mlir::StringAttr":$module,
+                     "mlir::StringAttr":$declared_name), [{
+      return $_get($_ctxt, local_name, name, module, declared_name,
+                   /*isPrivate=*/false);
+    }]>
+  ];
   let genVerifyDecl = 1;
   let extraClassDeclaration = [{
     /// The name of the entity in the used module.
@@ -398,19 +409,35 @@ def fir_UseAttr : fir_Attr<"Use"> {
     nothing visible and is not described. `loc` is the location of the
     statement.
 
+    In a module, a whole-module USE also records which of the names it makes
+    visible the module exports. With `private`, the names are private unless
+    an entity says otherwise. Without it, they are public unless an entity
+    says otherwise. Entities that the statement does not rename are such
+    exceptions.
+
     ```
     #fir.use<"m", loc("a.f90":2:3)>                              // use m
     #fir.use<"m", only [<"x">, <"y" -> "z">], loc("a.f90":3:3)>  // use m, only: x, y => z
     #fir.use<"m", [<"y" -> "z">], loc("a.f90":4:3)>              // use m, y => z
+    #fir.use<"m", private, [<"x">], loc("a.f90":5:3)>            // use m; private; public :: x
     ```
   }];
   let parameters = (ins "mlir::StringAttr":$module,
+      fir_KeywordFlagParameter<"private">:$isPrivate,
       fir_KeywordFlagParameter<"only">:$only,
       OptionalArrayRefParameter<"::fir::UseEntityAttr">:$entities,
       "mlir::LocationAttr":$loc);
   let assemblyFormat = [{
-    `<` $module `,` ($only^)? (` ` `[` $entities^ `]` `,`)? $loc `>`
+    `<` $module `,` ($isPrivate^ `,`)? ($only^)? (` ` `[` $entities^ `]` `,`)?
+    $loc `>`
   }];
+  let builders = [
+    AttrBuilder<(ins "mlir::StringAttr":$module, "bool":$only,
+                     "llvm::ArrayRef<::fir::UseEntityAttr>":$entities,
+                     "mlir::LocationAttr":$loc), [{
+      return $_get($_ctxt, module, /*isPrivate=*/false, only, entities, loc);
+    }]>
+  ];
   let genVerifyDecl = 1;
   let extraClassDeclaration = [{
     /// The Fortran name of \p entity in its defining module.

@@ -295,25 +295,22 @@ void fir::printFirAttribute(FIROpsDialect *dialect, mlir::Attribute attr,
 
 llvm::LogicalResult
 fir::UseAttr::verify(llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
-                     mlir::StringAttr module, bool only,
+                     mlir::StringAttr module, bool isPrivate, bool only,
                      llvm::ArrayRef<UseEntityAttr> entities,
                      mlir::LocationAttr) {
   if (module.getValue().empty())
     return emitError() << "a USE statement must name a module";
   if (only && entities.empty())
     return emitError() << "the ONLY list of a USE statement cannot be empty";
-  if (!only)
-    for (UseEntityAttr entity : entities)
-      if (!entity.getName())
-        return emitError()
-               << "an entity in a USE statement without ONLY must be renamed";
+  if (only && isPrivate)
+    return emitError() << "only a whole-module USE has a default accessibility";
   return mlir::success();
 }
 
 llvm::LogicalResult fir::UseEntityAttr::verify(
     llvm::function_ref<mlir::InFlightDiagnostic()> emitError,
     mlir::StringAttr localName, mlir::StringAttr name, mlir::StringAttr module,
-    mlir::StringAttr declaredName) {
+    mlir::StringAttr declaredName, bool) {
   if (localName.getValue().empty())
     return emitError() << "a USE entity must have a local name";
   if (name && name.getValue().empty())

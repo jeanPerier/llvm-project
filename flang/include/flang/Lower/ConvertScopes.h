@@ -24,6 +24,7 @@
 #include "mlir/IR/Location.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include <functional>
 
 namespace mlir::func {
@@ -70,9 +71,12 @@ public:
   fir::ScopeAttr genConstructScope(fir::ScopeAttr parent, mlir::Location loc,
                                    llvm::ArrayRef<fir::UseAttr> uses = {});
 
-  /// Describe a USE statement, or return null if it makes no data object
-  /// visible.
-  fir::UseAttr genUseAttr(const Fortran::lower::pft::UseStmt &useStmt);
+  /// Describe a USE statement of a BLOCK construct, or return null if it makes
+  /// no data object visible.
+  fir::UseAttr genUseAttr(const Fortran::lower::pft::UseStmt &useStmt) {
+    return genUseAttr(useStmt, /*modScope=*/nullptr,
+                      /*expandedWholeUses=*/nullptr);
+  }
 
   /// Whether a module has been used or defined in this unit.
   bool hasModuleScopes() const { return !moduleScopes.empty(); }
@@ -86,8 +90,14 @@ public:
   bool isDescribingModuleVariables() const { return describingModuleVariables; }
 
 private:
+  fir::UseAttr
+  genUseAttr(const Fortran::lower::pft::UseStmt &useStmt,
+             const Fortran::semantics::Scope *modScope,
+             llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *>
+                 *expandedWholeUses);
   llvm::SmallVector<fir::UseAttr>
-  genUseAttrs(const Fortran::lower::pft::UseStmtList &useStmts);
+  genUseAttrs(const Fortran::lower::pft::UseStmtList &useStmts,
+              const Fortran::semantics::Scope *modScope);
   fir::ScopeAttr getModuleScope(const Fortran::semantics::Scope &scope);
   fir::ScopeAttr genModuleScope(const Fortran::semantics::Scope &scope,
                                 mlir::Location loc,

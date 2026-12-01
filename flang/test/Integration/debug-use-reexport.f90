@@ -60,13 +60,16 @@ subroutine priv_consumer()
   end block
 end subroutine
 
-! The debug information does not restrict the users of priv_mid to the names
-! that it exports: the nested BLOCK imports priv_leaf along with priv_mid.
-! FIR-DAG: #fir.scope<module "priv_mid", uses = [#fir.use<"priv_leaf", #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
+! A module that is private by default records which USE-associated names it
+! exports. Only exposed_z is, so the nested BLOCK imports priv_mid and declares
+! exposed_z, rather than importing priv_leaf whose hidden_x would hide the
+! local variable.
+! FIR-DAG: #fir.scope<module "priv_mid", uses = [#fir.use<"priv_leaf", private, [<"exposed_z">], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 ! CHECK-DAG: ![[PRIV_MID:[0-9]+]] = !DIModule({{.*}}name: "priv_mid"
 ! CHECK-DAG: ![[PRIV_LEAF:[0-9]+]] = !DIModule({{.*}}name: "priv_leaf"
+! CHECK-DAG: ![[Z:[0-9]+]] = distinct !DIGlobalVariable(name: "exposed_z", {{.*}}scope: ![[PRIV_LEAF]],
 ! CHECK-DAG: distinct !DIGlobalVariable(name: "mid_y", {{.*}}scope: ![[PRIV_MID]],
 ! CHECK-DAG: distinct !DISubprogram(name: "priv_consumer", {{.*}}retainedNodes: ![[PRIV_NODES:[0-9]+]]
-! CHECK-DAG: ![[PRIV_NODES]] = !{![[IMP_PM:[0-9]+]], ![[IMP_PL:[0-9]+]]}
+! CHECK-DAG: ![[PRIV_NODES]] = !{![[IMP_PM:[0-9]+]], ![[IMP_Z:[0-9]+]]}
 ! CHECK-DAG: ![[IMP_PM]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[PRIV_LB:[0-9]+]], entity: ![[PRIV_MID]],
-! CHECK-DAG: ![[IMP_PL]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[PRIV_LB]], entity: ![[PRIV_LEAF]],
+! CHECK-DAG: ![[IMP_Z]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[PRIV_LB]], entity: ![[Z]],

@@ -89,6 +89,8 @@ private:
     mlir::LLVM::DIGlobalVariableExpressionAttr expression;
     // The global that an import attaches the expression to, if any.
     fir::GlobalOp storage;
+    // Whether the variable is not accessible by use association.
+    bool isPrivate = false;
   };
   // A USE looks up a source binding. The global carrying its record supplies
   // the storage, even after a linker or an optimization has renamed it.
@@ -132,8 +134,10 @@ private:
       moduleVariableNames[module].push_back(name);
   }
   const ModuleBindings &getModuleBindings(mlir::StringAttr module);
+  /// Collect the bindings that \p uses make visible in their scope, or only
+  /// those that the module of the scope exports if \p exportsOnly.
   void collectUseBindings(llvm::ArrayRef<fir::UseAttr> uses,
-                          ModuleBindings &bindings);
+                          ModuleBindings &bindings, bool exportsOnly = false);
 
   using Candidates =
       llvm::MapVector<mlir::StringAttr, llvm::SmallSetVector<ObjectKey, 2>>;
@@ -1421,9 +1425,10 @@ void AddDebugInfoPass::describeModuleVariable(
       mlir::LLVM::DIGlobalVariableExpressionAttr::get(&getContext(), gv, expr);
   // Storage defined elsewhere that the code of this unit does not refer to
   // gets no address: it would add an undefined symbol to the object.
-  recordModuleVariable(
-      source.getModule(), source.getName(),
-      {expression, member || hasAddress ? storage : fir::GlobalOp{}});
+  recordModuleVariable(source.getModule(), source.getName(),
+                       {expression,
+                        member || hasAddress ? storage : fir::GlobalOp{},
+                        source.getIsPrivate()});
   // Attach an external aggregate member only when this unit imports it.
   if (member ? !module.getIsDecl() : hasAddress)
     globalToGlobalExprsMap[storage].insert(expression);
@@ -1507,8 +1512,9 @@ void AddDebugInfoPass::collectModuleVariables(
   }
 }
 
-// Collect the data objects that a whole-module USE makes visible. Accessibility
-// is not described, so they include the private names of the modules.
+// Collect the data objects that a whole-module USE makes visible: the public
+// variables of the module and the public names that its USE statements make
+// visible.
 const AddDebugInfoPass::ModuleBindings &
 AddDebugInfoPass::getModuleBindings(mlir::StringAttr module) {
   // Insert before following edges, including cycles in hand-written FIR.
@@ -1517,22 +1523,29 @@ AddDebugInfoPass::getModuleBindings(mlir::StringAttr module) {
     return iter->second;
   ModuleBindings bindings;
   for (mlir::StringAttr name : moduleVariableNames.lookup(module))
-    bindings.objects.insert(fir::UseEntityAttr::get(
-        &getContext(), name, /*name=*/{}, module, /*declaredName=*/{}));
+    if (!moduleVariables.lookup({module, name}).isPrivate)
+      bindings.objects.insert(fir::UseEntityAttr::get(
+          &getContext(), name, /*name=*/{}, module, /*declaredName=*/{}));
 
   bindings.modules[module];
   if (fir::ScopeAttr scope = moduleScopes.lookup(module.getValue()))
-    collectUseBindings(scope.getUses(), bindings);
+    collectUseBindings(scope.getUses(), bindings, /*exportsOnly=*/true);
   auto &slot = moduleBindings[module];
   slot = std::move(bindings);
   return slot;
 }
 
 void AddDebugInfoPass::collectUseBindings(llvm::ArrayRef<fir::UseAttr> uses,
-                                          ModuleBindings &bindings) {
+                                          ModuleBindings &bindings,
+                                          bool exportsOnly) {
   llvm::MapVector<mlir::StringAttr, llvm::SmallVector<fir::UseAttr>> byModule;
   for (fir::UseAttr use : uses)
     byModule[use.getModule()].push_back(use);
+  // A private name hides the object from the users of the module, as a rename
+  // does under its original name.
+  auto isHidden = [&](fir::UseEntityAttr entity) {
+    return entity.getName() || (exportsOnly && entity.getIsPrivate());
+  };
   for (auto &[usedModule, statements] : byModule) {
     // The use-names that are not visible under their own name.
     ModuleBindings::Names renamed;
@@ -1542,15 +1555,19 @@ void AddDebugInfoPass::collectUseBindings(llvm::ArrayRef<fir::UseAttr> uses,
         whole = use;
       for (fir::UseEntityAttr entity : use.getEntities()) {
         mlir::StringAttr local = entity.getLocalName();
-        if (entity.getName())
+        if (isHidden(entity))
           renamed.insert(entity.getUseName());
+        if (exportsOnly && entity.getIsPrivate())
+          continue;
         mlir::StringAttr declared = use.getEntityName(entity);
         bindings.objects.insert(fir::UseEntityAttr::get(
             &getContext(), local, /*name=*/{}, use.getEntityModule(entity),
             declared == local ? mlir::StringAttr{} : declared));
       }
     }
-    if (!whole)
+    // The names of a whole USE with private names by default are exported
+    // only through the entities that make an exception.
+    if (!whole || (exportsOnly && whole.getIsPrivate()))
       continue;
 
     const ModuleBindings &child = getModuleBindings(usedModule);
@@ -1561,7 +1578,7 @@ void AddDebugInfoPass::collectUseBindings(llvm::ArrayRef<fir::UseAttr> uses,
       ModuleBindings::Names path = childImport.excluded;
       for (fir::UseAttr use : statements)
         for (fir::UseEntityAttr entity : use.getEntities())
-          if (entity.getName() &&
+          if (isHidden(entity) &&
               (usedModule == imported ||
                (use.getEntityModule(entity) == imported &&
                 entity.getUseName() == use.getEntityName(entity))))
@@ -1588,7 +1605,8 @@ AddDebugInfoPass::getCandidates(const ModuleBindings &visible) {
     if (auto it = moduleVariableNames.find(module);
         it != moduleVariableNames.end())
       for (mlir::StringAttr name : it->second)
-        if (!import.excluded.contains(name))
+        if (!import.excluded.contains(name) &&
+            !moduleVariables.lookup({module, name}).isPrivate)
           candidates[name].insert({module, name});
   return candidates;
 }
