@@ -28,11 +28,17 @@ end subroutine
 
 ! FIR-DAG: #fir.scope<module "facade", uses = [#fir.use<"origin", private, #{{loc[0-9]*}}>, #fir.use<"origin", only [<"ren" -> "orig_y" private>], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 
-! facade exports none of the names of origin, so its user imports facade only.
+! The module procedure imports origin with the rename. facade exports none of
+! the names of origin, so its user imports facade only.
 ! CHECK-DAG: ![[ORIGIN:[0-9]+]] = !DIModule({{.*}}name: "origin"
 ! CHECK-DAG: ![[FACADE:[0-9]+]] = !DIModule({{.*}}name: "facade"
 ! CHECK-DAG: ![[X:[0-9]+]] = distinct !DIGlobalVariable(name: "orig_x", {{.*}}scope: ![[ORIGIN]],
 ! CHECK-DAG: ![[Y:[0-9]+]] = distinct !DIGlobalVariable(name: "orig_y", {{.*}}scope: ![[ORIGIN]],
+! CHECK-DAG: ![[RUN_SP:[0-9]+]] = distinct !DISubprogram(name: "run", {{.*}}retainedNodes: ![[RUN_NODES:[0-9]+]]
+! CHECK-DAG: ![[RUN_NODES]] = !{![[RUN_ORIGIN:[0-9]+]]}
+! CHECK-DAG: ![[RUN_ORIGIN]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[RUN_SP]], entity: ![[ORIGIN]], {{.*}}elements: ![[RUN_RENAMES:[0-9]+]])
+! CHECK-DAG: ![[RUN_RENAMES]] = !{![[RUN_REN:[0-9]+]]}
+! CHECK-DAG: ![[RUN_REN]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "ren", scope: ![[RUN_SP]], entity: ![[Y]],
 ! CHECK-DAG: ![[CLIENT:[0-9]+]] = distinct !DISubprogram(name: "client", {{.*}}retainedNodes: ![[CLIENT_NODES:[0-9]+]]
 ! CHECK-DAG: ![[CLIENT_NODES]] = !{![[CLIENT_FACADE:[0-9]+]]}
 ! CHECK-DAG: ![[CLIENT_FACADE]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[CLIENT]], entity: ![[FACADE]],

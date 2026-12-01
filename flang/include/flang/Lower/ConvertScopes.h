@@ -24,6 +24,7 @@
 #include "mlir/IR/Location.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include <functional>
 
@@ -75,7 +76,7 @@ public:
   /// no data object visible.
   fir::UseAttr genUseAttr(const Fortran::lower::pft::UseStmt &useStmt) {
     return genUseAttr(useStmt, /*modScope=*/nullptr,
-                      /*expandedWholeUses=*/nullptr);
+                      /*expandedWholeUses=*/nullptr, /*namedObjects=*/nullptr);
   }
 
   /// Whether a module has been used or defined in this unit.
@@ -90,14 +91,17 @@ public:
   bool isDescribingModuleVariables() const { return describingModuleVariables; }
 
 private:
-  fir::UseAttr
-  genUseAttr(const Fortran::lower::pft::UseStmt &useStmt,
-             const Fortran::semantics::Scope *modScope,
-             llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *>
-                 *expandedWholeUses);
-  llvm::SmallVector<fir::UseAttr>
-  genUseAttrs(const Fortran::lower::pft::UseStmtList &useStmts,
-              const Fortran::semantics::Scope *modScope);
+  fir::UseAttr genUseAttr(
+      const Fortran::lower::pft::UseStmt &useStmt,
+      const Fortran::semantics::Scope *modScope,
+      llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *>
+          *expandedWholeUses,
+      llvm::SmallVectorImpl<const Fortran::semantics::Symbol *> *namedObjects);
+  llvm::SmallVector<fir::UseAttr> genUseAttrs(
+      const Fortran::lower::pft::UseStmtList &useStmts,
+      const Fortran::semantics::Scope *modScope,
+      llvm::SmallVectorImpl<const Fortran::semantics::Symbol *> *namedObjects =
+          nullptr);
   fir::ScopeAttr getModuleScope(const Fortran::semantics::Scope &scope);
   fir::ScopeAttr genModuleScope(const Fortran::semantics::Scope &scope,
                                 mlir::Location loc,
@@ -121,6 +125,10 @@ private:
   /// A USE references one of these module descriptions by source name.
   llvm::MapVector<const Fortran::semantics::Scope *, fir::ScopeAttr>
       moduleScopes;
+
+  /// The objects that the ONLY lists and renames of the modules defined in
+  /// the unit name, declared with the descriptions of the module variables.
+  llvm::SetVector<const Fortran::semantics::Symbol *> namedModuleObjects;
 
   /// Whether module variables are being described on their storage.
   bool describingModuleVariables = false;

@@ -13,6 +13,7 @@
 #include "flang/Lower/ConvertScopes.h"
 #include "flang/Evaluate/tools.h"
 #include "flang/Lower/AbstractConverter.h"
+#include "flang/Lower/ConvertVariable.h"
 #include "flang/Lower/Mangler.h"
 #include "flang/Optimizer/Builder/FIRBuilder.h"
 #include "flang/Semantics/tools.h"
@@ -52,6 +53,23 @@ getModuleOfDataObject(const Fortran::semantics::Symbol &ultimate) {
   return owner.IsModule() ? owner.symbol() : nullptr;
 }
 
+/// Whether a module data object is stored in a global of its own, which a
+/// declaration can name without other side effects.
+static bool hasOwnStorage(const Fortran::semantics::Symbol &ultimate) {
+  const auto *object =
+      ultimate.detailsIf<Fortran::semantics::ObjectEntityDetails>();
+  if (!object && !Fortran::semantics::IsProcedurePointer(ultimate))
+    return false;
+  return !(object && object->IsCoarray()) &&
+         !Fortran::semantics::IsNamedConstant(ultimate) &&
+         !ultimate.test(Fortran::semantics::Symbol::Flag::CrayPointee) &&
+         !ultimate.test(Fortran::semantics::Symbol::Flag::AccDeclare) &&
+         !ultimate.test(Fortran::semantics::Symbol::Flag::OmpDeclareTarget) &&
+         !Fortran::semantics::GetCUDADataAttr(&ultimate) &&
+         !Fortran::semantics::FindCommonBlockContaining(ultimate) &&
+         !Fortran::semantics::FindEquivalenceSet(ultimate);
+}
+
 /// A local identifier and the name under which the used module makes the
 /// object accessible. A re-export also names the declaring module of the
 /// object, and its name there if it differs.
@@ -76,13 +94,14 @@ genUseEntityAttr(mlir::MLIRContext *context, mlir::StringAttr usedModule,
 }
 
 /// Describe a USE statement. In a module, \p modScope is the scope of the
-/// module.
-static fir::UseAttr
-genUseAttr(mlir::MLIRContext *context, const Fortran::parser::UseStmt &useStmt,
-           mlir::StringAttr usedModule, mlir::Location loc,
-           const Fortran::semantics::Scope *modScope,
-           llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *>
-               *expandedWholeUses) {
+/// module, and \p namedObjects collects the objects of the ONLY list and the
+/// renames.
+static fir::UseAttr genUseAttr(
+    mlir::MLIRContext *context, const Fortran::parser::UseStmt &useStmt,
+    mlir::StringAttr usedModule, mlir::Location loc,
+    const Fortran::semantics::Scope *modScope,
+    llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *> *expandedWholeUses,
+    llvm::SmallVectorImpl<const Fortran::semantics::Symbol *> *namedObjects) {
   llvm::SmallVector<fir::UseEntityAttr> entities;
   auto isPrivate = [&](const Fortran::semantics::Symbol &local) {
     return modScope && local.attrs().test(Fortran::semantics::Attr::PRIVATE);
@@ -104,11 +123,14 @@ genUseAttr(mlir::MLIRContext *context, const Fortran::parser::UseStmt &useStmt,
     const Fortran::semantics::Symbol &ultimate =
         getDebugDataSymbol(useName.symbol->GetUltimate());
     if (const Fortran::semantics::Symbol *module =
-            getModuleOfDataObject(ultimate))
+            getModuleOfDataObject(ultimate)) {
+      if (namedObjects)
+        namedObjects->push_back(&ultimate);
       entities.push_back(genUseEntityAttr(context, usedModule,
                                           toStringRef(localName.source),
                                           toStringRef(useName.source), ultimate,
                                           *module, isPrivateName(localName)));
+    }
   };
   auto addRename = [&](const Fortran::parser::Rename &rename) {
     if (const auto *names =
@@ -229,8 +251,8 @@ ScopeConverter::genConstructScope(fir::ScopeAttr parent, mlir::Location loc,
 fir::UseAttr ScopeConverter::genUseAttr(
     const Fortran::lower::pft::UseStmt &useStmt,
     const Fortran::semantics::Scope *modScope,
-    llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *>
-        *expandedWholeUses) {
+    llvm::SmallPtrSetImpl<const Fortran::semantics::Scope *> *expandedWholeUses,
+    llvm::SmallVectorImpl<const Fortran::semantics::Symbol *> *namedObjects) {
   const Fortran::parser::UseStmt &stmt = useStmt.statement.value();
   mlir::MLIRContext *context = &getMLIRContext();
   if (stmt.moduleName.symbol && stmt.moduleName.symbol->scope())
@@ -241,16 +263,18 @@ fir::UseAttr ScopeConverter::genUseAttr(
           : mlir::StringAttr::get(context, toStringRef(stmt.moduleName.source));
   return ::genUseAttr(context, stmt, usedModule,
                       genSourceLocation(useStmt.source), modScope,
-                      expandedWholeUses);
+                      expandedWholeUses, namedObjects);
 }
 
-llvm::SmallVector<fir::UseAttr>
-ScopeConverter::genUseAttrs(const Fortran::lower::pft::UseStmtList &useStmts,
-                            const Fortran::semantics::Scope *modScope) {
+llvm::SmallVector<fir::UseAttr> ScopeConverter::genUseAttrs(
+    const Fortran::lower::pft::UseStmtList &useStmts,
+    const Fortran::semantics::Scope *modScope,
+    llvm::SmallVectorImpl<const Fortran::semantics::Symbol *> *namedObjects) {
   llvm::SmallVector<fir::UseAttr> uses;
   llvm::SmallPtrSet<const Fortran::semantics::Scope *, 4> expandedWholeUses;
   for (const Fortran::lower::pft::UseStmt *useStmt : useStmts)
-    if (fir::UseAttr use = genUseAttr(*useStmt, modScope, &expandedWholeUses))
+    if (fir::UseAttr use =
+            genUseAttr(*useStmt, modScope, &expandedWholeUses, namedObjects))
       uses.push_back(use);
   return uses;
 }
@@ -270,9 +294,11 @@ ScopeConverter::getModuleScope(const Fortran::semantics::Scope &scope) {
 /// Describe module objects on the global that supplies their storage. The
 /// same COMMON global can hold members from more than one module.
 void ScopeConverter::attachModuleScopes() {
-  // The member types are only translated for debug information, so they must
-  // not add runtime type information to the program.
+  // The declarations and member types are only translated for debug
+  // information, so they must not add runtime type information to the program.
   llvm::SaveAndRestore describing(describingModuleVariables, true);
+  for (const Fortran::semantics::Symbol *object : namedModuleObjects)
+    Fortran::lower::declareModuleVariable(converter, *object);
   fir::FirOpBuilder &builder = converter.getFirOpBuilder();
   mlir::MLIRContext *context = &getMLIRContext();
   llvm::DenseMap<fir::GlobalOp, llvm::SmallVector<mlir::Attribute>> members;
@@ -410,9 +436,17 @@ void ScopeConverter::genDefinedModuleScope(
   const Fortran::semantics::Scope &scope = mod.getScope();
   if (!isEnabled() || !scope.symbol())
     return;
-  moduleScopes[&scope] =
+  llvm::SmallVector<const Fortran::semantics::Symbol *> namedObjects;
+  fir::ScopeAttr moduleScope =
       genModuleScope(scope, genSourceLocation(mod.getStartingSourceLoc()),
-                     genUseAttrs(mod.useStmts, &scope));
+                     genUseAttrs(mod.useStmts, &scope, &namedObjects));
+  moduleScopes[&scope] = moduleScope;
+  // A procedure instantiates the objects that its USE statements name. Those
+  // of a module are declared, so that the debug information of the procedures
+  // of the module, and of the scopes that use it, can refer to them.
+  for (const Fortran::semantics::Symbol *object : namedObjects)
+    if (hasOwnStorage(*object))
+      namedModuleObjects.insert(object);
 }
 
 /// Each entry point of a procedure has its own scope, which is the identity

@@ -76,6 +76,11 @@ void initializeCloneAtRuntime(Fortran::lower::AbstractConverter &converter,
 /// called.
 void defineModuleVariable(AbstractConverter &, const pft::Variable &var);
 
+/// Declare the fir::GlobalOp of a variable of another module, as for a used
+/// variable, but without taking its address.
+void declareModuleVariable(AbstractConverter &,
+                           const Fortran::semantics::Symbol &sym);
+
 /// Create fir::GlobalOp for all common blocks, including their initial values
 /// if they have one. This should be called before lowering any scopes so that
 /// common block globals are available when a common appear in a scope.

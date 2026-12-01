@@ -183,10 +183,20 @@ private:
                               mlir::LLVM::DICompileUnitAttr cuAttr,
                               fir::DebugTypeGenerator &typeGen,
                               mlir::SymbolTable &symbolTable);
+  /// Add the imports of the USE statements of \p sourceScope to \p imports,
+  /// and the names of the described objects that they make visible to
+  /// \p boundNames, if any.
   void addUseImports(fir::ScopeAttr sourceScope,
                      mlir::LLVM::DIScopeAttr diScope, ImportList &imports,
                      mlir::LLVM::DIFileAttr fileAttr,
-                     mlir::LLVM::DICompileUnitAttr cuAttr);
+                     mlir::LLVM::DICompileUnitAttr cuAttr,
+                     llvm::DenseSet<mlir::StringAttr> *boundNames = nullptr);
+  llvm::SmallVector<fir::ScopeAttr>
+  getHostModuleScopes(fir::ScopeAttr procedureScope);
+  void addProcedureImports(fir::ScopeAttr procedureScope,
+                           mlir::LLVM::DIScopeAttr diScope, ImportList &imports,
+                           mlir::LLVM::DIFileAttr fileAttr,
+                           mlir::LLVM::DICompileUnitAttr cuAttr);
   bool createCommonBlockGlobal(fir::cg::XDeclareOp declOp,
                                const std::string &name,
                                mlir::LLVM::DIFileAttr fileAttr,
@@ -1140,13 +1150,13 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
   }
 
   const bool procedureHasImports =
-      procedureScope && !procedureScope.getUses().empty();
+      procedureScope && (!procedureScope.getUses().empty() ||
+                         !getHostModuleScopes(procedureScope).empty());
   auto collectImports = [&](mlir::LLVM::DISubprogramAttr self,
                             LexicalBlockBuilder &blocks,
                             llvm::ArrayRef<fir::ScopeAttr> importScopes) {
     ImportList imports;
-    if (procedureScope)
-      addUseImports(procedureScope, self, imports, fileAttr, cuAttr);
+    addProcedureImports(procedureScope, self, imports, fileAttr, cuAttr);
     blocks.subprogramSelf = self;
     for (fir::ScopeAttr scope : importScopes) {
       mlir::LLVM::DIScopeAttr block =
@@ -1611,14 +1621,78 @@ AddDebugInfoPass::getCandidates(const ModuleBindings &visible) {
   return candidates;
 }
 
+/// The modules whose USE statements a procedure of a module sees through host
+/// association: its module, and the ancestors of a submodule.
+llvm::SmallVector<fir::ScopeAttr>
+AddDebugInfoPass::getHostModuleScopes(fir::ScopeAttr procedureScope) {
+  llvm::SmallVector<fir::ScopeAttr> hosts;
+  if (!procedureScope)
+    return hosts;
+  for (fir::ScopeAttr host = procedureScope.getParent();
+       host && host.isModule(); host = host.getParent())
+    // The compilation unit lists the module scope that records its USE
+    // statements.
+    if (fir::ScopeAttr module = moduleScopes.lookup(host.getDebugModuleName());
+        module && !module.getUses().empty())
+      hosts.push_back(module);
+  return hosts;
+}
+
+/// Imports of a procedure, followed by those of the USE statements of its host
+/// modules. A debugger searches them as one set, so the host modules do not
+/// declare a name that the procedure binds.
+void AddDebugInfoPass::addProcedureImports(
+    fir::ScopeAttr procedureScope, mlir::LLVM::DIScopeAttr diScope,
+    ImportList &imports, mlir::LLVM::DIFileAttr fileAttr,
+    mlir::LLVM::DICompileUnitAttr cuAttr) {
+  if (!procedureScope)
+    return;
+  llvm::DenseSet<mlir::StringAttr> boundNames;
+  addUseImports(procedureScope, diScope, imports, fileAttr, cuAttr,
+                &boundNames);
+  using Import = mlir::LLVM::DIImportedEntityAttr;
+  auto isBound = [&](mlir::LLVM::DINodeAttr node) {
+    auto import = mlir::cast<Import>(node);
+    if (import.getTag() != llvm::dwarf::DW_TAG_imported_declaration)
+      return false;
+    mlir::StringAttr name = import.getName();
+    if (!name)
+      if (auto gv = mlir::dyn_cast<mlir::LLVM::DIGlobalVariableAttr>(
+              import.getEntity()))
+        name = gv.getName();
+    return name && boundNames.contains(name);
+  };
+  for (fir::ScopeAttr module : getHostModuleScopes(procedureScope)) {
+    ImportList moduleImports;
+    llvm::DenseSet<mlir::StringAttr> moduleNames;
+    addUseImports(module, diScope, moduleImports, fileAttr, cuAttr,
+                  &moduleNames);
+    for (mlir::Attribute node : moduleImports.nodes) {
+      auto import = mlir::cast<Import>(node);
+      if (isBound(import))
+        continue;
+      // The original name of a dropped rename child stays visible.
+      llvm::SmallVector<mlir::LLVM::DINodeAttr> children(
+          llvm::make_filter_range(import.getElements(),
+                                  [&](auto child) { return !isBound(child); }));
+      if (children.size() != import.getElements().size())
+        import = Import::get(&getContext(), import.getTag(), import.getScope(),
+                             import.getEntity(), import.getFile(),
+                             import.getLine(), import.getName(), children);
+      imports.nodes.push_back(import);
+    }
+    boundNames.insert(moduleNames.begin(), moduleNames.end());
+  }
+}
+
 // Interpret all USE statements in one scoping unit together (F2023
 // 14.2.2p6-7). A rename in any statement suppresses the original use-name
 // in every unrestricted USE of that module. An explicit ONLY can restore it.
-void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
-                                     mlir::LLVM::DIScopeAttr diScope,
-                                     ImportList &imports,
-                                     mlir::LLVM::DIFileAttr fileAttr,
-                                     mlir::LLVM::DICompileUnitAttr cuAttr) {
+void AddDebugInfoPass::addUseImports(
+    fir::ScopeAttr sourceScope, mlir::LLVM::DIScopeAttr diScope,
+    ImportList &imports, mlir::LLVM::DIFileAttr fileAttr,
+    mlir::LLVM::DICompileUnitAttr cuAttr,
+    llvm::DenseSet<mlir::StringAttr> *boundNames) {
   mlir::MLIRContext *context = &getContext();
   llvm::MapVector<mlir::StringAttr, llvm::SmallVector<fir::UseAttr>>
       usesByModule;
@@ -1631,6 +1705,9 @@ void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
   ModuleBindings visible;
   collectUseBindings(sourceScope.getUses(), visible);
   Candidates candidates = getCandidates(visible);
+  if (boundNames)
+    for (const auto &entry : candidates)
+      boundNames->insert(entry.first);
   // A debugger treats the name of an imported declaration as a symbol of its
   // own, and silently picks one of several. An unnamed declaration of each
   // candidate lets it report the ambiguity instead.
