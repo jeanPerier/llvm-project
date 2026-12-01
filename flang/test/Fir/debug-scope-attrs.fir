@@ -30,7 +30,7 @@
 // CHECK-DAG: #scope_mod_s = #fir.scope<module "s", parent = #scope_mod_m, #{{.*}}>
 // CHECK-DAG: #[[PROC:.*]] = #fir.scope<procedure "f", parent = #scope_mod_s, uses = [#fir.use<"m", #{{.*}}>, #fir.use<"n", only [<"x">, <"y" -> "z">, <"w" from "p" named "v">], #{{.*}}>], #{{.*}}>
 // CHECK-DAG: #[[BLOCK:.*]] = #fir.scope<construct, parent = #[[PROC]], uses = [#fir.use<"o", #{{.*}}>], #{{.*}}>
-// CHECK-DAG: #[[BRANCH:.*]] = #fir.scope<construct, parent = #[[BLOCK]], #{{.*}}>
+// CHECK-DAG: #[[BRANCH:.*]] = #fir.scope<construct "3", parent = #[[BLOCK]], #{{.*}}>
 // CHECK-DAG: #[[CALL1]] = loc(fused<#[[BLOCK]]>[
 // CHECK-DAG: #[[CALL2]] = loc(fused<#[[BRANCH]]>[
 // CHECK-DAG: #[[FUNC]] = loc(fused<#[[PROC]]>[
@@ -43,7 +43,7 @@
 #s = #fir.scope<module "s", parent = #m, loc("test.f90":10:1)>
 #f = #fir.scope<procedure "f", parent = #s, uses = [#fir.use<"m", loc("test.f90":13:5)>, #fir.use<"n", only [<"x">, <"y" -> "z">, <"w" from "p" named "v">], loc("test.f90":14:5)>], loc("test.f90":12:3)>
 #b = #fir.scope<construct, parent = #f, uses = [#fir.use<"o", loc("test.f90":15:7)>], loc("test.f90":14:5)>
-#c = #fir.scope<construct, parent = #b, loc("test.f90":16:7)>
+#c = #fir.scope<construct "3", parent = #b, loc("test.f90":16:7)>
 
 module {
   fir.global private @_QMpEd <{module_vars = [#fir.module_var<"p", "d", loc("test.f90":4:14)>]}> : i32 loc(unknown)

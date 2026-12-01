@@ -242,10 +242,17 @@ bool ScopeConverter::isEnabled() const {
 }
 
 fir::ScopeAttr
-ScopeConverter::genConstructScope(fir::ScopeAttr parent, mlir::Location loc,
+ScopeConverter::genConstructScope(const Fortran::lower::pft::Evaluation &stmt,
+                                  fir::ScopeAttr parent, mlir::Location loc,
                                   llvm::ArrayRef<fir::UseAttr> uses) {
-  return fir::ScopeAttr::get(&getMLIRContext(), fir::ScopeKind::Construct,
-                             mlir::StringAttr{}, loc, parent, uses);
+  mlir::MLIRContext *context = &getMLIRContext();
+  mlir::StringAttr name;
+  // A macro invocation can expand several sibling constructs at the same
+  // file, line and column. The statement index tells them apart.
+  if (!constructPositions.insert({parent, loc}).second)
+    name = mlir::StringAttr::get(context, std::to_string(stmt.printIndex));
+  return fir::ScopeAttr::get(context, fir::ScopeKind::Construct, name, loc,
+                             parent, uses);
 }
 
 fir::UseAttr ScopeConverter::genUseAttr(

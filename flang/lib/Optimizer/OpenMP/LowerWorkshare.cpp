@@ -406,7 +406,7 @@ static void collectThreadLocalReads(Region &scope, ThreadLocalReads &reads) {
 /// Simple shallow copies suffice for our purposes in this pass, so we implement
 /// this simpler alternative to the full fledged `createCopyFunc` in the
 /// frontend
-static mlir::func::FuncOp createCopyFunc(mlir::Location loc, mlir::Type varType,
+static mlir::func::FuncOp createCopyFunc(mlir::Type varType,
                                          fir::FirOpBuilder builder) {
   mlir::ModuleOp module = builder.getModule();
   auto rt = cast<fir::ReferenceType>(varType);
@@ -417,7 +417,9 @@ static mlir::func::FuncOp createCopyFunc(mlir::Location loc, mlir::Type varType,
   if (auto decl = module.lookupSymbol<mlir::func::FuncOp>(copyFuncName))
     return decl;
 
-  // create function
+  // All workshares copying this type share one compiler-generated function.
+  // Its definition and body have no Fortran source scope of their own.
+  mlir::Location loc = builder.getUnknownLoc();
   mlir::OpBuilder::InsertionGuard guard(builder);
   mlir::OpBuilder modBuilder(module.getBodyRegion());
   llvm::SmallVector<mlir::Type> argsTy = {varType, varType};
@@ -662,7 +664,7 @@ static void parallelizeRegion(Region &sourceRegion, Region &targetRegion,
           cleanupBlock(singleBlock);
           for (auto var : singleOperands.copyprivateVars) {
             mlir::func::FuncOp funcOp =
-                createCopyFunc(loc, var.getType(), firCopyFuncBuilder);
+                createCopyFunc(var.getType(), firCopyFuncBuilder);
             singleOperands.copyprivateSyms.push_back(
                 SymbolRefAttr::get(funcOp));
           }

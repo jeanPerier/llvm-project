@@ -2017,13 +2017,14 @@ private:
   /// begins at the current statement. It lasts until the next branch or the
   /// end of the construct, and lets debug information make the names that
   /// the branch associates visible only in the branch.
-  void startLexicalScope(llvm::ArrayRef<fir::UseAttr> uses = {}) {
+  void startLexicalScope(const Fortran::lower::pft::Evaluation &stmt,
+                         llvm::ArrayRef<fir::UseAttr> uses = {}) {
     assert(!activeConstructStack.empty() && "must be inside a construct");
     ConstructContext &construct = activeConstructStack.back();
     construct.lexicalScope = {};
     if (scopeConverter.isEnabled())
       construct.lexicalScope = scopeConverter.genConstructScope(
-          getLexicalScope(), genSourceLocation(currentPosition), uses);
+          stmt, getLexicalScope(), genSourceLocation(currentPosition), uses);
   }
 
   /// Return the innermost active source scope.
@@ -4632,7 +4633,7 @@ private:
         if (eval.lowerAsUnstructured())
           maybeStartBlock(e.block);
         localSymbols.pushScope();
-        startLexicalScope();
+        startLexicalScope(e);
         for (const Fortran::parser::Association &assoc :
              std::get<std::list<Fortran::parser::Association>>(stmt->t)) {
           Fortran::semantics::Symbol &sym =
@@ -4660,6 +4661,7 @@ private:
   /// Start the lexical scope of a BLOCK construct that has its own variables
   /// or USE statements.
   void startBlockScope(const Fortran::parser::BlockConstruct &blockConstruct,
+                       const Fortran::lower::pft::Evaluation &blockStmt,
                        bool hasVariables) {
     if (!scopeConverter.isEnabled())
       return;
@@ -4672,7 +4674,7 @@ private:
         uses.push_back(use);
     if (!hasVariables && uses.empty())
       return;
-    startLexicalScope(uses);
+    startLexicalScope(blockStmt, uses);
   }
 
   void genFIR(const Fortran::parser::BlockConstruct &blockConstruct) {
@@ -4696,7 +4698,7 @@ private:
         scopeBlockIdMap.try_emplace(&scope, ++blockId);
         Fortran::lower::pft::VariableList variables =
             Fortran::lower::pft::getScopeVariableList(scope, eval);
-        startBlockScope(blockConstruct, !variables.empty());
+        startBlockScope(blockConstruct, e, !variables.empty());
         Fortran::lower::AggregateStoreMap storeMap;
         for (const Fortran::lower::pft::Variable &var : variables) {
           // Do no instantiate again variables from the block host
@@ -4884,7 +4886,7 @@ private:
       localSymbols.popScope();
     localSymbols.pushScope();
     activeConstructStack.back().pushedScope = true;
-    startLexicalScope();
+    startLexicalScope(getEval());
     const Fortran::semantics::Symbol &assocEntitySymbol =
         getAssociatingEntitySymbol(
             bridge.getSemanticsContext().FindScope(getEval().position));
@@ -5003,7 +5005,7 @@ private:
          getEval().getNestedEvaluations()) {
       setCurrentPosition(eval.position);
       if (eval.getIf<Fortran::parser::TypeGuardStmt>())
-        startLexicalScope();
+        startLexicalScope(eval);
       mlir::Location loc = toLocation();
       if (auto *selectTypeStmt =
               eval.getIf<Fortran::parser::SelectTypeStmt>()) {

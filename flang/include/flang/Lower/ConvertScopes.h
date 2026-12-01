@@ -23,6 +23,7 @@
 #include "flang/Optimizer/Dialect/FIROps.h"
 #include "mlir/IR/Location.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -68,8 +69,9 @@ public:
   void endProcedure() { procedureScope = {}; }
 
   /// Describe the scope of a construct, or of a branch of a construct, that
-  /// starts at \p loc.
-  fir::ScopeAttr genConstructScope(fir::ScopeAttr parent, mlir::Location loc,
+  /// starts at \p stmt.
+  fir::ScopeAttr genConstructScope(const Fortran::lower::pft::Evaluation &stmt,
+                                   fir::ScopeAttr parent, mlir::Location loc,
                                    llvm::ArrayRef<fir::UseAttr> uses = {});
 
   /// Describe a USE statement of a BLOCK construct, or return null if it makes
@@ -135,6 +137,8 @@ private:
 
   /// Debug information scope of the procedure being lowered.
   fir::ScopeAttr procedureScope;
+  llvm::DenseSet<std::pair<fir::ScopeAttr, mlir::LocationAttr>>
+      constructPositions;
 };
 
 } // namespace Fortran::lower

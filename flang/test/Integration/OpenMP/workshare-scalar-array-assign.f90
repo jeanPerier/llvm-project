@@ -8,14 +8,26 @@
 
 !RUN: %flang_fc1 -emit-hlfir -fopenmp -O3 %s -o - | FileCheck %s --check-prefix HLFIR
 !RUN: %flang_fc1 -emit-fir -fopenmp -O3 %s -o - | FileCheck %s --check-prefix FIR
+!RUN: %flang_fc1 -emit-llvm -fopenmp -debug-info-kind=standalone %s -o - | FileCheck %s --check-prefix DEBUG --implicit-check-not='name: "local_name"'
+
+module values
+  integer :: scalar
+end module
 
 subroutine sb1(a, x)
+  use values, only: local_name => scalar
   integer :: a
   integer :: x(:)
   !$omp parallel workshare
   x = a
   !$omp end parallel workshare
 end subroutine
+
+! The runtime copy function is shared by all workshares of the same type.
+! Only the source procedure owns the imported name.
+! DEBUG: define internal void @_workshare_copy_i32(
+! DEBUG: ![[PROC:[0-9]+]] = distinct !DISubprogram(name: "sb1",
+! DEBUG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "local_name", scope: ![[PROC]],
 
 ! HLFIR:     omp.parallel {
 ! HLFIR:       omp.workshare {
@@ -26,6 +38,7 @@ end subroutine
 ! HLFIR:       omp.terminator
 ! HLFIR:     } {omp.combined}
 
+! FIR:     %[[ARRAY:.*]] = fir.rebox
 ! FIR:     omp.parallel {
 ! FIR:       %[[SCALAR_ALLOCA:.*]] = fir.alloca i32
 ! FIR:       omp.single copyprivate(%[[SCALAR_ALLOCA]] -> @_workshare_copy_i32 : !fir.ref<i32>) {
@@ -34,9 +47,9 @@ end subroutine
 ! FIR:         omp.terminator
 ! FIR:       }
 ! FIR:       %[[SCALAR_RELOAD:.*]] = fir.load %[[SCALAR_ALLOCA]] : !fir.ref<i32>
-! FIR:       %6:3 = fir.box_dims %3, %c0 : (!fir.box<!fir.array<?xi32>>, index) -> (index, index, index)
+! FIR:       %[[DIMS:.*]]:3 = fir.box_dims %[[ARRAY]], %c0 : (!fir.box<!fir.array<?xi32>>, index) -> (index, index, index)
 ! FIR:       omp.wsloop nowait {
-! FIR:         omp.loop_nest (%arg2) : index = (%c1) to (%6#1) inclusive step (%c1) {
+! FIR:         omp.loop_nest (%arg2) : index = (%c1) to (%[[DIMS]]#1) inclusive step (%c1) {
 ! FIR:           fir.store %[[SCALAR_RELOAD]]
 ! FIR:           omp.yield
 ! FIR:         }

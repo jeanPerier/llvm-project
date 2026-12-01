@@ -325,7 +325,10 @@ def fir_ScopeAttr : fir_Attr<"Scope",
 
     `parent` is the lexical host, or the parent of a submodule. `uses`
     records the USE statements written in the scope. The scope of each
-    entry point of a procedure is named after that entry point.
+    entry point of a procedure is named after that entry point. A construct
+    is unnamed unless a sibling construct starts at the same source position,
+    e.g. when one preprocessor macro expands both. Such a construct is named
+    after the index of its first statement in the procedure.
 
     ```
     #scope_mod_m = #fir.scope<module "m", loc("a.f90":1:1)>
@@ -334,6 +337,7 @@ def fir_ScopeAttr : fir_Attr<"Scope",
         uses = [#fir.use<"other", loc("a.f90":6:3)>],
         loc("a.f90":5:1)>
     #scope1 = #fir.scope<construct, parent = #scope, loc("a.f90":9:3)>
+    #scope2 = #fir.scope<construct "7", parent = #scope, loc("a.f90":9:3)>
     ```
   }];
   let parameters = (ins EnumParameter<fir_ScopeKind>:$kind,
