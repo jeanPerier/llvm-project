@@ -20,6 +20,7 @@
 
 #include "flang/Lower/PFTBuilder.h"
 #include "flang/Optimizer/Dialect/FIRAttr.h"
+#include "flang/Optimizer/Dialect/FIROps.h"
 #include "mlir/IR/Location.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
@@ -35,7 +36,8 @@ class AbstractConverter;
 /// Describes the scopes of the program unit being lowered with `#fir.scope`
 /// attributes. A procedure or construct scope is attached to the locations of
 /// the operations it contains. Module scopes are attached to the location of
-/// the MLIR module.
+/// the MLIR module, and module variables to the globals that supply their
+/// storage.
 class ScopeConverter {
 public:
   /// Generates the location of a source position, outside of any scope.
@@ -75,8 +77,13 @@ public:
   /// Whether a module has been used or defined in this unit.
   bool hasModuleScopes() const { return !moduleScopes.empty(); }
 
-  /// Attach the module scopes to the location of the MLIR module.
+  /// Attach the module scopes to the location of the MLIR module, and the
+  /// module variables to the globals that supply their storage. This must be
+  /// called after all the globals have been created.
   void attachModuleScopes();
+
+  /// Whether types are being translated only to describe module variables.
+  bool isDescribingModuleVariables() const { return describingModuleVariables; }
 
 private:
   llvm::SmallVector<fir::UseAttr>
@@ -85,6 +92,10 @@ private:
   fir::ScopeAttr genModuleScope(const Fortran::semantics::Scope &scope,
                                 mlir::Location loc,
                                 llvm::ArrayRef<fir::UseAttr> uses);
+  void collectModuleVariables(
+      const Fortran::semantics::Scope &scope, fir::ScopeAttr module,
+      llvm::DenseMap<fir::GlobalOp, llvm::SmallVector<mlir::Attribute>>
+          &members);
   mlir::MLIRContext &getMLIRContext();
 
   AbstractConverter &converter;
@@ -100,6 +111,9 @@ private:
   /// A USE references one of these module descriptions by source name.
   llvm::MapVector<const Fortran::semantics::Scope *, fir::ScopeAttr>
       moduleScopes;
+
+  /// Whether module variables are being described on their storage.
+  bool describingModuleVariables = false;
 
   /// Debug information scope of the procedure being lowered.
   fir::ScopeAttr procedureScope;

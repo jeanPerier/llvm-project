@@ -81,7 +81,6 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/ADT/StringSet.h"
 #include "llvm/IR/Assumptions.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
@@ -627,7 +626,8 @@ public:
 
     // Keep one description for each module used or defined in the unit.
     if (scopeConverter.hasModuleScopes())
-      scopeConverter.attachModuleScopes();
+      createBuilderOutsideOfFuncOpAndDo(
+          [&]() { scopeConverter.attachModuleScopes(); });
   }
 
   /// Declare a function.
@@ -1372,7 +1372,9 @@ public:
                         Fortran::lower::SymbolRef typeInfoSym,
                         const Fortran::semantics::DerivedTypeSpec &typeSpec,
                         fir::RecordType type) override final {
-    typeInfoConverter.registerTypeInfo(*this, loc, typeInfoSym, typeSpec, type);
+    if (!scopeConverter.isDescribingModuleVariables())
+      typeInfoConverter.registerTypeInfo(*this, loc, typeInfoSym, typeSpec,
+                                         type);
   }
 
   llvm::StringRef

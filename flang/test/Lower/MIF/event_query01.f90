@@ -69,12 +69,12 @@ end subroutine
 ! COARRAY: %[[VAL_4:.*]]:2 = hlfir.declare %[[VAL_3]] uniq_name("_QFquery_with_kindsEc8") : (!fir.ref<i64>) -> (!fir.ref<i64>, !fir.ref<i64>)
 ! COARRAY: %[[VAL_5:.*]] = fir.address_of(@_QFquery_with_kindsEev) : !fir.ref<!fir.box<!fir.heap<!fir.type<_QM__fortran_builtinsT__builtin_event_type{{.*}}>>, corank:1>>
 ! COARRAY: %[[VAL_6:.*]]:2 = hlfir.declare %[[VAL_5]] uniq_name("_QFquery_with_kindsEev") : {{.*}}
-! COARRAY: %[[VAL_7:.*]] = fir.address_of(@_QMiso_fortran_env_implECint16) : !fir.ref<i32>
-! COARRAY: %[[VAL_8:.*]]:2 = hlfir.declare %[[VAL_7]] uniq_name("_QMiso_fortran_env_implECint16") fortran_attrs<parameter> : (!fir.ref<i32>) -> (!fir.ref<i32>, !fir.ref<i32>)
-! COARRAY: %[[VAL_9:.*]] = fir.address_of(@_QMiso_fortran_env_implECint32) : !fir.ref<i32>
-! COARRAY: %[[VAL_10:.*]]:2 = hlfir.declare %[[VAL_9]] uniq_name("_QMiso_fortran_env_implECint32") fortran_attrs<parameter> : (!fir.ref<i32>) -> (!fir.ref<i32>, !fir.ref<i32>)
-! COARRAY: %[[VAL_11:.*]] = fir.address_of(@_QMiso_fortran_env_implECint64) : !fir.ref<i32>
-! COARRAY: %[[VAL_12:.*]]:2 = hlfir.declare %[[VAL_11]] uniq_name("_QMiso_fortran_env_implECint64") fortran_attrs<parameter> : (!fir.ref<i32>) -> (!fir.ref<i32>, !fir.ref<i32>)
+! COARRAY: %[[VAL_7:.*]] = fir.address_of(@_QM__fortran_intrinsic__iso_fortran_env_implECint16) : !fir.ref<i32>
+! COARRAY: %[[VAL_8:.*]]:2 = hlfir.declare %[[VAL_7]] uniq_name("_QM__fortran_intrinsic__iso_fortran_env_implECint16") fortran_attrs<parameter> : (!fir.ref<i32>) -> (!fir.ref<i32>, !fir.ref<i32>)
+! COARRAY: %[[VAL_9:.*]] = fir.address_of(@_QM__fortran_intrinsic__iso_fortran_env_implECint32) : !fir.ref<i32>
+! COARRAY: %[[VAL_10:.*]]:2 = hlfir.declare %[[VAL_9]] uniq_name("_QM__fortran_intrinsic__iso_fortran_env_implECint32") fortran_attrs<parameter> : (!fir.ref<i32>) -> (!fir.ref<i32>, !fir.ref<i32>)
+! COARRAY: %[[VAL_11:.*]] = fir.address_of(@_QM__fortran_intrinsic__iso_fortran_env_implECint64) : !fir.ref<i32>
+! COARRAY: %[[VAL_12:.*]]:2 = hlfir.declare %[[VAL_11]] uniq_name("_QM__fortran_intrinsic__iso_fortran_env_implECint64") fortran_attrs<parameter> : (!fir.ref<i32>) -> (!fir.ref<i32>, !fir.ref<i32>)
 ! COARRAY: %[[VAL_13:.*]] = fir.alloca i16 <{bindc_name = "s2", uniq_name = "_QFquery_with_kindsEs2"}>
 ! COARRAY: %[[VAL_14:.*]]:2 = hlfir.declare %[[VAL_13]] uniq_name("_QFquery_with_kindsEs2") : (!fir.ref<i16>) -> (!fir.ref<i16>, !fir.ref<i16>)
 ! COARRAY: %[[VAL_15:.*]] = fir.alloca i32 <{bindc_name = "s4", uniq_name = "_QFquery_with_kindsEs4"}>
