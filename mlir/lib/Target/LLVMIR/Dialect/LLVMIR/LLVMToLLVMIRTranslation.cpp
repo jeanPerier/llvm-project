@@ -476,13 +476,34 @@ lookupNonFunctionSymbolCallee(FlatSymbolRefAttr attr, mlir::Type calleeFuncType,
   return {calleeGV, calleeType};
 }
 
+/// Find the local scope of a location. The scopes of the callees of an inlined
+/// location describe their frames: the location is in the scope of its
+/// outermost caller.
+static LLVM::DILocalScopeAttr findLocalScope(Location loc) {
+  if (auto callSite = dyn_cast<CallSiteLoc>(loc))
+    return findLocalScope(callSite.getCaller());
+  if (auto nameLoc = dyn_cast<NameLoc>(loc))
+    return findLocalScope(nameLoc.getChildLoc());
+  if (auto opaqueLoc = dyn_cast<OpaqueLoc>(loc))
+    return findLocalScope(opaqueLoc.getFallbackLocation());
+  auto fusedLoc = dyn_cast<FusedLoc>(loc);
+  if (!fusedLoc)
+    return {};
+  if (auto scope =
+          dyn_cast_or_null<LLVM::DILocalScopeAttr>(fusedLoc.getMetadata()))
+    return scope;
+  for (Location child : fusedLoc.getLocations())
+    if (LLVM::DILocalScopeAttr scope = findLocalScope(child))
+      return scope;
+  return {};
+}
+
 static llvm::DILocalScope *
 getLocalScopeFromLoc(llvm::IRBuilderBase &builder, Location loc,
                      LLVM::ModuleTranslation &moduleTranslation) {
-  if (auto scopeLoc =
-          loc->findInstanceOf<FusedLocWith<LLVM::DILocalScopeAttr>>())
+  if (LLVM::DILocalScopeAttr scope = findLocalScope(loc))
     if (auto *localScope = llvm::dyn_cast<llvm::DILocalScope>(
-            moduleTranslation.translateDebugInfo(scopeLoc.getMetadata())))
+            moduleTranslation.translateDebugInfo(scope)))
       return localScope;
   return builder.GetInsertBlock()->getParent()->getSubprogram();
 }

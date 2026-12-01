@@ -74,17 +74,41 @@ void DebugTranslation::finalizeExternalModuleGlobals() {
   unit->replaceGlobalVariables(llvm::MDTuple::get(llvmCtx, globals));
 }
 
+/// Find the subprogram of a location. A function created for inlined code,
+/// e.g. the declaration of a function that the code calls, has a location
+/// whose callees have subprograms of their own.
+static LLVM::DISubprogramAttr findSubprogram(Location loc) {
+  if (auto callSite = dyn_cast<CallSiteLoc>(loc))
+    return findSubprogram(callSite.getCaller());
+  if (auto nameLoc = dyn_cast<NameLoc>(loc))
+    return findSubprogram(nameLoc.getChildLoc());
+  if (auto opaqueLoc = dyn_cast<OpaqueLoc>(loc))
+    return findSubprogram(opaqueLoc.getFallbackLocation());
+  auto fusedLoc = dyn_cast<FusedLoc>(loc);
+  if (!fusedLoc)
+    return {};
+  if (auto sp =
+          dyn_cast_or_null<LLVM::DISubprogramAttr>(fusedLoc.getMetadata()))
+    return sp;
+  for (Location child : fusedLoc.getLocations())
+    if (LLVM::DISubprogramAttr sp = findSubprogram(child))
+      return sp;
+  return {};
+}
+
 /// Translate the debug information for the given function.
 void DebugTranslation::translate(LLVMFuncOp func, llvm::Function &llvmFunc) {
   if (!debugEmissionIsEnabled)
     return;
 
-  // Look for a sub program attached to the function.
-  auto spLoc =
-      func.getLoc()->findInstanceOf<FusedLocWith<LLVM::DISubprogramAttr>>();
-  if (!spLoc)
+  // Look for a sub program attached to the function. A declaration can only
+  // have the declaration of a subprogram.
+  LLVM::DISubprogramAttr sp = findSubprogram(func.getLoc());
+  if (!sp || (func.isExternal() &&
+              bitEnumContainsAll(sp.getSubprogramFlags(),
+                                 LLVM::DISubprogramFlags::Definition)))
     return;
-  llvmFunc.setSubprogram(translate(spLoc.getMetadata()));
+  llvmFunc.setSubprogram(translate(sp));
 }
 
 //===----------------------------------------------------------------------===//
