@@ -104,9 +104,8 @@ end subroutine
 ! FIR: hlfir.declare %{{.*}} uniq_name("_QFblocksEx") : {{.*}} loc(#[[X:loc[0-9]*]])
 ! FIR: hlfir.declare %{{.*}} uniq_name("_QFblocksB1Ex") : {{.*}} loc(#[[B1X:loc[0-9]*]])
 
-! The compilation unit lists the imported modules. A module read from a module
-! file has no USE statements. A USE names the declaring module of an entity
-! that the used module re-exports.
+! A module read from a module file has no USE statements. A USE names the
+! declaring module of a re-exported object.
 ! FIR-DAG: #scope_mod_pa = #fir.scope<module "pa", #{{loc[0-9]*}}>
 ! FIR-DAG: #[[BLOCKS:scope[0-9]*]] = #fir.scope<procedure "blocks", uses = [#fir.use<"ancestor", #{{.*}}>], #{{.*}}>
 ! FIR-DAG: #fir.scope<procedure "onlys", uses = [#fir.use<"pm", only [<"used_var">], #{{.*}}>, #fir.use<"pm", only [<"ren" -> "other">], #{{.*}}>], #{{.*}}>
@@ -120,19 +119,15 @@ end subroutine
 ! CHECK-DAG: ![[ANCESTOR_MOD:.*]] = !DIModule(scope: null, name: "ancestor", isDecl: true)
 ! CHECK-DAG: ![[SECOND_MOD:.*]] = !DIModule(scope: null, name: "second", isDecl: true)
 ! CHECK-DAG: ![[PA_MOD:.*]] = !DIModule(scope: null, name: "pa", isDecl: true)
-! CHECK-DAG: ![[SECOND_ONLY:.*]] = distinct !DIGlobalVariable(name: "second_only", linkageName: "_QMsecondEsecond_only", scope: !{{.*}}, {{.*}}isDefinition: false)
 
 ! CHECK-DAG: ![[ITEM1:.*]] = distinct !DIGlobalVariable(name: "item", linkageName: "_QMfirstEitem", scope: !{{.*}}, {{.*}}isDefinition: false)
 ! CHECK-DAG: ![[UNUSED1:.*]] = distinct !DIGlobalVariable(name: "first_unused", linkageName: "_QMfirstEfirst_unused", scope: !{{.*}}, {{.*}}isDefinition: false)
-! CHECK-DAG: ![[ITEM2:.*]] = distinct !DIGlobalVariable(name: "item", linkageName: "_QMsecondEitem", scope: !{{.*}}, {{.*}}isDefinition: false)
 ! CHECK-DAG: ![[USED:.*]] = distinct !DIGlobalVariable(name: "used_var", linkageName: "_QMpmEused_var", scope: !{{.*}}, {{.*}}isDefinition: false)
 ! CHECK-DAG: ![[OTHER:.*]] = distinct !DIGlobalVariable(name: "other", linkageName: "_QMpmEother", scope: !{{.*}}, {{.*}}isDefinition: false)
 
 ! The USE in the procedure is imported in the subprogram. The ones in the
 ! BLOCK constructs are imported in their lexical blocks, the same lexical
-! blocks that hold the code and the x of the BLOCK. USE of a whole module in
-! a nested BLOCK also imports its variables one by one so that they hide the
-! ones imported in outer scopes.
+! blocks that hold the code and the x of the BLOCK.
 ! CHECK-DAG: ![[BLOCKS_SP:.*]] = distinct !DISubprogram(name: "blocks", {{.*}}retainedNodes: ![[BLOCKS_NODES:[0-9]+]]
 ! CHECK-DAG: ![[BLOCKS_NODES]] = !{![[IMP_ANCESTOR:[0-9]+]], {{.*}}}
 ! CHECK-DAG: ![[IMP_ANCESTOR]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[BLOCKS_SP]], entity: ![[ANCESTOR_MOD]], file: !{{.*}})
@@ -143,8 +138,6 @@ end subroutine
 ! CHECK-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[LB1]], entity: ![[ITEM1]], file: !{{.*}})
 ! CHECK-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[LB1]], entity: ![[UNUSED1]], file: !{{.*}})
 ! CHECK-DAG: !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[LB2]], entity: ![[SECOND_MOD]], file: !{{.*}})
-! CHECK-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[LB2]], entity: ![[ITEM2]], file: !{{.*}})
-! CHECK-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[LB2]], entity: ![[SECOND_ONLY]], file: !{{.*}})
 ! CHECK-DAG: !DILocation(line: 12, column: {{.*}}, scope: ![[LB2]])
 
 ! "use pm, only:" imports nothing, and the ONLY lists import what they list.
@@ -153,16 +146,13 @@ end subroutine
 ! CHECK-DAG: ![[IMP_USED]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[ONLYS_SP]], entity: ![[USED]], file: !{{.*}})
 ! CHECK-DAG: ![[IMP_REN]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "ren", scope: ![[ONLYS_SP]], entity: ![[OTHER]], file: !{{.*}})
 
-! "use pa" imports module pa. What pa re-exports from pm is not imported, since
-! this unit reads pa from a module file and does not know its USE statements.
+! The USE statements of pa are not in its module file, so only pa is imported.
 ! CHECK-DAG: ![[VIAPA_SP:.*]] = distinct !DISubprogram(name: "viapa", {{.*}}retainedNodes: ![[VIAPA_NODES:[0-9]+]]
 ! CHECK-DAG: ![[VIAPA_NODES]] = !{![[IMP_PA:[0-9]+]]}
 ! CHECK-DAG: ![[IMP_PA]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[VIAPA_SP]], entity: ![[PA_MOD]], file: !{{.*}})
 
 ! The renames and the ONLY list resolve the re-exports of facade to pm.
-! A second unrestricted USE renames t, and an explicit ONLY restores a. The
-! other binding b of the same object is not imported, for the same reason as
-! the re-exports of pa.
+! A second unrestricted USE renames t, and an explicit ONLY restores a.
 ! CHECK-DAG: ![[LAYER:[0-9]+]] = distinct !DISubprogram(name: "layered", {{.*}}retainedNodes: ![[NODES:[0-9]+]]
 ! CHECK-DAG: ![[NODES]] = !{![[MOD:[0-9]+]], ![[A:[0-9]+]]}
 ! CHECK-DAG: ![[MOD]] = !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[LAYER]], {{.*}}elements: ![[RENAMES:[0-9]+]])

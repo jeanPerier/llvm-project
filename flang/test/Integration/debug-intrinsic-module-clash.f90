@@ -13,7 +13,7 @@
 ! FIR-DAG: #fir.module_var<"iso_c_binding", "c_int", #{{loc[0-9]*}}>
 ! FIR-DAG: #fir.module_var<"__fortran_intrinsic__iso_c_binding", "c_int", #{{loc[0-9]*}}>
 ! FIR-DAG: #scope_mod_iso_c_binding = #fir.scope<module "iso_c_binding", uses = [#fir.use<"mod_helper", #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
-! FIR-DAG: #scope_mod___fortran_intrinsic__iso_c_binding = #fir.scope<module "__fortran_intrinsic__iso_c_binding", #{{loc[0-9]*}}>
+! FIR-DAG: #scope_mod___fortran_intrinsic__iso_c_binding = #fir.scope<module "__fortran_intrinsic__iso_c_binding", {{(uses = \[#fir.use<"__fortran_builtins", .*\], )?}}#{{loc[0-9]*}}>
 ! FIR-DAG: #scope_mod_bridge = #fir.scope<module "bridge", uses = [#fir.use<"__fortran_intrinsic__iso_c_binding", only [<"intr_k" -> "c_int">], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 ! FIR-DAG: #fir.scope<procedure "sub_user", uses = [#fir.use<"iso_c_binding", #{{loc[0-9]*}}>, #fir.use<"bridge", only [<"intr_k" from "__fortran_intrinsic__iso_c_binding" named "c_int">], #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
 ! FIR-DAG: #fir.scope<procedure "sub_intr", uses = [#fir.use<"__fortran_intrinsic__iso_c_binding", #{{loc[0-9]*}}>], #{{loc[0-9]*}}>
@@ -27,10 +27,10 @@
 ! LLVM-DAG: ![[USER_X:[0-9]+]] = distinct !DIGlobalVariable(name: "user_x", linkageName: "_QMiso_c_bindingEuser_x", scope: ![[USER_MOD]], {{.*}}isDefinition: true)
 ! LLVM-DAG: ![[USER_CINT:[0-9]+]] = distinct !DIGlobalVariable(name: "c_int", linkageName: "_QMiso_c_bindingEc_int", scope: ![[USER_MOD]], {{.*}}isDefinition: true)
 ! LLVM-DAG: ![[INTR_CINT:[0-9]+]] = distinct !DIGlobalVariable(name: "c_int", linkageName: "_QM__fortran_intrinsic__iso_c_bindingECc_int", scope: ![[INTR_MOD]], {{.*}}isDefinition: true)
-! LLVM-DAG: ![[HELPER_V:[0-9]+]] = distinct !DIGlobalVariable(name: "helper_v", linkageName: "_QMmod_helperEhelper_v",
+! LLVM-DAG: !{{[0-9]+}} = distinct !DIGlobalVariable(name: "helper_v", linkageName: "_QMmod_helperEhelper_v", scope: ![[HELPER_MOD:[0-9]+]],
 ! LLVM-DAG: ![[SUB_USER:[0-9]+]] = distinct !DISubprogram(name: "sub_user",
 ! LLVM-DAG: !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[SUB_USER]], entity: ![[USER_MOD]],
-! LLVM-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, scope: ![[SUB_USER]], entity: ![[HELPER_V]],
+! LLVM-DAG: !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[SUB_USER]], entity: ![[HELPER_MOD]],
 ! LLVM-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "intr_k", scope: ![[SUB_USER]], entity: ![[INTR_CINT]],
 ! LLVM-DAG: ![[SUB_INTR:[0-9]+]] = distinct !DISubprogram(name: "sub_intr",
 ! LLVM-DAG: !DIImportedEntity(tag: DW_TAG_imported_module, scope: ![[SUB_INTR]], entity: ![[INTR_MOD]],
@@ -40,8 +40,10 @@
 ! SEP-DAG: ![[SEP_INTR_MOD:[0-9]+]] = !DIModule(scope: null, name: "__fortran_intrinsic__iso_c_binding", isDecl: true)
 ! SEP-DAG: ![[SEP_USER_CINT:[0-9]+]] = distinct !DIGlobalVariable(name: "c_int", linkageName: "_QMiso_c_bindingEc_int", scope: ![[SEP_USER_MOD]],
 ! SEP-DAG: ![[SEP_INTR_CINT:[0-9]+]] = distinct !DIGlobalVariable(name: "c_int", linkageName: "_QM__fortran_intrinsic__iso_c_bindingECc_int", scope: ![[SEP_INTR_MOD]],
-! SEP-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "uk", scope: !{{[0-9]+}}, entity: ![[SEP_USER_CINT]],
-! SEP-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "ik", scope: !{{[0-9]+}}, entity: ![[SEP_INTR_CINT]],
+! SEP-DAG: ![[SEP_SP:[0-9]+]] = distinct !DISubprogram(name: "sep_both",
+! SEP-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "uk", scope: ![[SEP_SP]], entity: ![[SEP_USER_CINT]],
+! SEP-DAG: ![[SEP_BLOCK:[0-9]+]] = distinct !DILexicalBlock(scope: ![[SEP_SP]],
+! SEP-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "ik", scope: ![[SEP_BLOCK]], entity: ![[SEP_INTR_CINT]],
 
 !--- same-tu.f90
 module mod_helper
@@ -90,6 +92,16 @@ subroutine use_both()
   end block
 end subroutine
 
+subroutine use_user()
+  use, non_intrinsic :: iso_c_binding, only: v => c_int
+  print *, v
+end subroutine
+
+subroutine use_builtin()
+  use, intrinsic :: iso_c_binding, only: v => c_int
+  print *, v
+end subroutine
+
 ! The two constants need independent backing storage even when their module,
 ! Fortran name and PARAMETER attribute are identical.
 ! CONST-DAG: @_QMiso_c_bindingECc_int = linkonce_odr constant i32 777, {{.*}}!dbg ![[USER:[0-9]+]]
@@ -98,6 +110,14 @@ end subroutine
 ! CONST-DAG: ![[INTR]] = !DIGlobalVariableExpression(var: ![[I:[0-9]+]],
 ! CONST-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "user_value", {{.*}}entity: ![[U]],
 ! CONST-DAG: !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "builtin_value", {{.*}}entity: ![[I]],
+
+! Both procedures call their constant v. Each subprogram imports its own one.
+! CONST-DAG: ![[USER_SP:[0-9]+]] = distinct !DISubprogram(name: "use_user", {{.*}}retainedNodes: ![[USER_NODES:[0-9]+]])
+! CONST-DAG: ![[INTR_SP:[0-9]+]] = distinct !DISubprogram(name: "use_builtin", {{.*}}retainedNodes: ![[INTR_NODES:[0-9]+]])
+! CONST-DAG: ![[USER_NODES]] = !{![[UV:[0-9]+]]}
+! CONST-DAG: ![[INTR_NODES]] = !{![[IV:[0-9]+]]}
+! CONST-DAG: ![[UV]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "v", scope: ![[USER_SP]], entity: ![[U]],
+! CONST-DAG: ![[IV]] = !DIImportedEntity(tag: DW_TAG_imported_declaration, name: "v", scope: ![[INTR_SP]], entity: ![[I]],
 
 !--- sep-tu.f90
 subroutine sep_both(res)

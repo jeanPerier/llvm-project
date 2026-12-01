@@ -319,9 +319,9 @@ def fir_ScopeAttr : fir_Attr<"Scope",
 
     The procedure and construct scopes of executable code are fused into
     its locations. The compilation unit lists module scopes. A module read
-    from a module file has an unknown opening location and no USE
-    statements. USE statements refer to modules by Fortran name, so a chain
-    of USE statements does not nest module scopes.
+    from a module file has an unknown opening location and no USE entries.
+    USE entries refer to modules by Fortran name, so a chain of USE statements
+    does not nest module scopes.
 
     `parent` is the lexical host, or the parent of a submodule. `uses`
     records the USE statements written in the scope. The scope of each

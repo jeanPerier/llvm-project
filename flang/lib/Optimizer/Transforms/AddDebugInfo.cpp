@@ -89,7 +89,6 @@ private:
     mlir::LLVM::DIGlobalVariableExpressionAttr expression;
     // The global that an import attaches the expression to, if any.
     fir::GlobalOp storage;
-    bool isPrivate = false;
   };
   // A USE looks up a source binding. The global carrying its record supplies
   // the storage, even after a linker or an optimization has renamed it.
@@ -99,17 +98,46 @@ private:
   /// order of their storage.
   llvm::DenseMap<mlir::StringAttr, llvm::SmallVector<mlir::StringAttr>>
       moduleVariableNames;
-  /// The data objects that a whole-module USE of each module makes visible,
-  /// as computed by getModuleBindings.
-  llvm::DenseMap<mlir::StringAttr, llvm::SmallVector<fir::UseEntityAttr>>
-      moduleBindings;
+  struct ModuleBindings {
+    /// A local name and the module and name of its ultimate object. Two paths
+    /// to one object coalesce. Two different objects can make a name ambiguous.
+    llvm::SetVector<fir::UseEntityAttr> objects;
+    /// The modules whose names a whole USE makes visible under their original
+    /// names, except for those renamed along the path. Multiple paths expose
+    /// the union of their names. Importing these modules
+    /// also exposes the variables that are described in other object files.
+    using Names = llvm::SmallSetVector<mlir::StringAttr, 4>;
+    struct ImportedModule {
+      Names excluded;
+      mlir::LocationAttr useLoc;
+    };
+    llvm::MapVector<mlir::StringAttr, ImportedModule> modules;
+    /// Whether \p object is visible through one of the modules.
+    bool isImported(fir::UseEntityAttr object) const {
+      mlir::StringAttr name = object.getDeclaredName();
+      if (name && name != object.getLocalName())
+        return false;
+      auto it = modules.find(object.getModule());
+      return it != modules.end() &&
+             !it->second.excluded.contains(object.getLocalName());
+    }
+  };
+  llvm::DenseMap<mlir::StringAttr, ModuleBindings> moduleBindings;
+  /// A module and the name of an object in it.
+  using ObjectKey = std::pair<mlir::StringAttr, mlir::StringAttr>;
 
   void recordModuleVariable(mlir::StringAttr module, mlir::StringAttr name,
                             ModuleVariable variable) {
     if (moduleVariables.try_emplace({module, name}, variable).second)
       moduleVariableNames[module].push_back(name);
   }
-  llvm::ArrayRef<fir::UseEntityAttr> getModuleBindings(mlir::StringAttr module);
+  const ModuleBindings &getModuleBindings(mlir::StringAttr module);
+  void collectUseBindings(llvm::ArrayRef<fir::UseAttr> uses,
+                          ModuleBindings &bindings);
+
+  using Candidates =
+      llvm::MapVector<mlir::StringAttr, llvm::SmallSetVector<ObjectKey, 2>>;
+  Candidates getCandidates(const ModuleBindings &visible);
 
   /// The imported entities of a debug scope.
   struct ImportList {
@@ -152,8 +180,8 @@ private:
                               fir::DebugTypeGenerator &typeGen,
                               mlir::SymbolTable &symbolTable);
   void addUseImports(fir::ScopeAttr sourceScope,
-                     mlir::LLVM::DIScopeAttr diScope, bool isNestedScope,
-                     ImportList &imports, mlir::LLVM::DIFileAttr fileAttr,
+                     mlir::LLVM::DIScopeAttr diScope, ImportList &imports,
+                     mlir::LLVM::DIFileAttr fileAttr,
                      mlir::LLVM::DICompileUnitAttr cuAttr);
   bool createCommonBlockGlobal(fir::cg::XDeclareOp declOp,
                                const std::string &name,
@@ -316,7 +344,10 @@ static mlir::ArrayAttr getGlobalVariableExpressions(fir::GlobalOp global) {
 
 static fir::GlobalOp getAddressedGlobal(fir::cg::XDeclareOp declOp,
                                         mlir::SymbolTable &symbols) {
-  if (auto addr = declOp.getMemref().getDefiningOp<fir::AddrOfOp>())
+  mlir::Value memref = declOp.getMemref();
+  if (auto cast = memref.getDefiningOp<fir::VolatileCastOp>())
+    memref = cast.getValue();
+  if (auto addr = memref.getDefiningOp<fir::AddrOfOp>())
     return symbols.lookup<fir::GlobalOp>(addr.getSymbol().getRootReference());
   return {};
 }
@@ -1104,20 +1135,20 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
                                   fileAttr, cuAttr);
   }
 
+  const bool procedureHasImports =
+      procedureScope && !procedureScope.getUses().empty();
   auto collectImports = [&](mlir::LLVM::DISubprogramAttr self,
                             LexicalBlockBuilder &blocks,
                             llvm::ArrayRef<fir::ScopeAttr> importScopes) {
     ImportList imports;
     if (procedureScope)
-      addUseImports(procedureScope, self, fir::isInternalProcedure(funcOp),
-                    imports, fileAttr, cuAttr);
+      addUseImports(procedureScope, self, imports, fileAttr, cuAttr);
     blocks.subprogramSelf = self;
     for (fir::ScopeAttr scope : importScopes) {
       mlir::LLVM::DIScopeAttr block =
           blocks.getCandidateImportBlock(scope, self);
       ImportList blockImports;
-      addUseImports(scope, block, /*isNestedScope=*/true, blockImports,
-                    fileAttr, cuAttr);
+      addUseImports(scope, block, blockImports, fileAttr, cuAttr);
       if (!blockImports.nodes.empty()) {
         blocks.markImportScope(scope);
         imports.nodes.append(blockImports.nodes);
@@ -1170,8 +1201,7 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
       if (!lineTableOrDirectivesOnly && procedureScope)
         targetImportScopes = targetBlocks.collectImportScopes(targetOp);
       if (lineTableOrDirectivesOnly ||
-          ((!procedureScope || procedureScope.getUses().empty()) &&
-           targetImportScopes.empty())) {
+          (!procedureHasImports && targetImportScopes.empty())) {
         auto spAttr = mlir::LLVM::DISubprogramAttr::get(
             context, id, compilationUnit, Scope, name, name, funcFileAttr, line,
             line, flags, spTy, /*retainedNodes=*/{}, /*annotations=*/{});
@@ -1259,8 +1289,7 @@ void AddDebugInfoPass::handleFuncOp(mlir::func::FuncOp funcOp,
 
   mlir::LLVM::DISubprogramAttr spAttr;
   llvm::SmallVector<mlir::Attribute> retainedNodes;
-  if ((procedureScope && !procedureScope.getUses().empty()) ||
-      !blockScopesWithUses.empty()) {
+  if (procedureHasImports || !blockScopesWithUses.empty()) {
     mlir::DistinctAttr recId =
         mlir::DistinctAttr::create(mlir::UnitAttr::get(context));
     // The debug attribute in MLIR are readonly once created. But in case of
@@ -1392,10 +1421,9 @@ void AddDebugInfoPass::describeModuleVariable(
       mlir::LLVM::DIGlobalVariableExpressionAttr::get(&getContext(), gv, expr);
   // Storage defined elsewhere that the code of this unit does not refer to
   // gets no address: it would add an undefined symbol to the object.
-  recordModuleVariable(source.getModule(), source.getName(),
-                       {expression,
-                        member || hasAddress ? storage : fir::GlobalOp{},
-                        source.getIsPrivate()});
+  recordModuleVariable(
+      source.getModule(), source.getName(),
+      {expression, member || hasAddress ? storage : fir::GlobalOp{}});
   // Attach an external aggregate member only when this unit imports it.
   if (member ? !module.getIsDecl() : hasAddress)
     globalToGlobalExprsMap[storage].insert(expression);
@@ -1430,8 +1458,22 @@ void AddDebugInfoPass::collectModuleVariables(
       return true;
     if (!referenced) {
       referenced.emplace();
+      // The declaration of a variable that a USE statement names is not a
+      // reference: code generation drops it when nothing uses it, together
+      // with the casts of the address that it declares.
+      auto isUnusedDeclaration = [](auto &self, mlir::Operation *user) -> bool {
+        if (mlir::isa<fir::VolatileCastOp, fir::ConvertOp>(user))
+          return llvm::all_of(user->getUsers(), [&](mlir::Operation *castUser) {
+            return self(self, castUser);
+          });
+        return mlir::isa<fir::cg::XDeclareOp>(user) && user->use_empty();
+      };
       getOperation().walk([&](fir::AddrOfOp addr) {
-        referenced->insert(addr.getSymbol().getRootReference());
+        if (addr->use_empty() ||
+            !llvm::all_of(addr->getUsers(), [&](mlir::Operation *user) {
+              return isUnusedDeclaration(isUnusedDeclaration, user);
+            }))
+          referenced->insert(addr.getSymbol().getRootReference());
       });
     }
     return referenced->contains(storage.getSymNameAttr());
@@ -1465,61 +1507,90 @@ void AddDebugInfoPass::collectModuleVariables(
   }
 }
 
-// The data objects visible through a whole-module USE of a module: its own
-// variables that have storage in this unit, and those it obtains by use
-// association when this unit has its USE statements. Accessibility of the
-// latter is not described, and a module read from a module file contributes
-// only its own variables. Elements name their declaring module unless it is
-// the used module.
-llvm::ArrayRef<fir::UseEntityAttr>
+// Collect the data objects that a whole-module USE makes visible. Accessibility
+// is not described, so they include the private names of the modules.
+const AddDebugInfoPass::ModuleBindings &
 AddDebugInfoPass::getModuleBindings(mlir::StringAttr module) {
+  // Insert before following edges, including cycles in hand-written FIR.
   auto [iter, inserted] = moduleBindings.try_emplace(module);
   if (!inserted)
     return iter->second;
-  mlir::MLIRContext *context = &getContext();
-  llvm::SmallVector<fir::UseEntityAttr> bindings;
-  llvm::DenseSet<mlir::StringAttr> names;
-  auto addBinding = [&](mlir::StringAttr local,
-                        mlir::StringAttr declaringModule,
-                        mlir::StringAttr declaredName) {
-    if (names.insert(local).second)
-      bindings.push_back(fir::UseEntityAttr::get(
-          context, local, /*name=*/{}, declaringModule,
-          declaredName == local ? mlir::StringAttr{} : declaredName));
-  };
+  ModuleBindings bindings;
   for (mlir::StringAttr name : moduleVariableNames.lookup(module))
-    if (!moduleVariables.lookup({module, name}).isPrivate)
-      addBinding(name, /*declaringModule=*/{}, /*declaredName=*/{});
+    bindings.objects.insert(fir::UseEntityAttr::get(
+        &getContext(), name, /*name=*/{}, module, /*declaredName=*/{}));
 
-  if (fir::ScopeAttr scope = moduleScopes.lookup(module.getValue())) {
-    llvm::MapVector<mlir::StringAttr, llvm::SmallVector<fir::UseAttr>>
-        usesByModule;
-    for (fir::UseAttr use : scope.getUses())
-      usesByModule[use.getModule()].push_back(use);
-    for (auto &[usedModule, uses] : usesByModule) {
-      llvm::DenseSet<mlir::StringAttr> renamedUseNames;
-      bool importsWholeModule = false;
-      for (fir::UseAttr use : uses) {
-        importsWholeModule |= !use.getOnly();
-        for (fir::UseEntityAttr entity : use.getEntities()) {
-          if (entity.getName())
-            renamedUseNames.insert(entity.getUseName());
-          addBinding(entity.getLocalName(), use.getEntityModule(entity),
-                     use.getEntityName(entity));
-        }
-      }
-      if (importsWholeModule)
-        for (fir::UseEntityAttr entity : getModuleBindings(usedModule))
-          if (!renamedUseNames.contains(entity.getLocalName()))
-            addBinding(entity.getLocalName(),
-                       entity.getModule() ? entity.getModule() : usedModule,
-                       entity.getDeclaredName() ? entity.getDeclaredName()
-                                                : entity.getLocalName());
-    }
-  }
+  bindings.modules[module];
+  if (fir::ScopeAttr scope = moduleScopes.lookup(module.getValue()))
+    collectUseBindings(scope.getUses(), bindings);
   auto &slot = moduleBindings[module];
   slot = std::move(bindings);
   return slot;
+}
+
+void AddDebugInfoPass::collectUseBindings(llvm::ArrayRef<fir::UseAttr> uses,
+                                          ModuleBindings &bindings) {
+  llvm::MapVector<mlir::StringAttr, llvm::SmallVector<fir::UseAttr>> byModule;
+  for (fir::UseAttr use : uses)
+    byModule[use.getModule()].push_back(use);
+  for (auto &[usedModule, statements] : byModule) {
+    // The use-names that are not visible under their own name.
+    ModuleBindings::Names renamed;
+    fir::UseAttr whole;
+    for (fir::UseAttr use : statements) {
+      if (!use.getOnly() && !whole)
+        whole = use;
+      for (fir::UseEntityAttr entity : use.getEntities()) {
+        mlir::StringAttr local = entity.getLocalName();
+        if (entity.getName())
+          renamed.insert(entity.getUseName());
+        mlir::StringAttr declared = use.getEntityName(entity);
+        bindings.objects.insert(fir::UseEntityAttr::get(
+            &getContext(), local, /*name=*/{}, use.getEntityModule(entity),
+            declared == local ? mlir::StringAttr{} : declared));
+      }
+    }
+    if (!whole)
+      continue;
+
+    const ModuleBindings &child = getModuleBindings(usedModule);
+    for (fir::UseEntityAttr object : child.objects)
+      if (!renamed.contains(object.getLocalName()))
+        bindings.objects.insert(object);
+    for (const auto &[imported, childImport] : child.modules) {
+      ModuleBindings::Names path = childImport.excluded;
+      for (fir::UseAttr use : statements)
+        for (fir::UseEntityAttr entity : use.getEntities())
+          if (entity.getName() &&
+              (usedModule == imported ||
+               (use.getEntityModule(entity) == imported &&
+                entity.getUseName() == use.getEntityName(entity))))
+            path.insert(entity.getUseName());
+      auto [it, inserted] = bindings.modules.try_emplace(imported);
+      if (inserted)
+        it->second = {std::move(path), whole.getLoc()};
+      else
+        it->second.excluded.remove_if(
+            [&](mlir::StringAttr name) { return !path.contains(name); });
+    }
+  }
+}
+
+/// The described objects that each local name can stand for.
+AddDebugInfoPass::Candidates
+AddDebugInfoPass::getCandidates(const ModuleBindings &visible) {
+  Candidates candidates;
+  for (fir::UseEntityAttr object : visible.objects)
+    candidates[object.getLocalName()].insert(
+        {object.getModule(), object.getDeclaredName() ? object.getDeclaredName()
+                                                      : object.getLocalName()});
+  for (const auto &[module, import] : visible.modules)
+    if (auto it = moduleVariableNames.find(module);
+        it != moduleVariableNames.end())
+      for (mlir::StringAttr name : it->second)
+        if (!import.excluded.contains(name))
+          candidates[name].insert({module, name});
+  return candidates;
 }
 
 // Interpret all USE statements in one scoping unit together (F2023
@@ -1527,7 +1598,7 @@ AddDebugInfoPass::getModuleBindings(mlir::StringAttr module) {
 // in every unrestricted USE of that module. An explicit ONLY can restore it.
 void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
                                      mlir::LLVM::DIScopeAttr diScope,
-                                     bool isNestedScope, ImportList &imports,
+                                     ImportList &imports,
                                      mlir::LLVM::DIFileAttr fileAttr,
                                      mlir::LLVM::DICompileUnitAttr cuAttr) {
   mlir::MLIRContext *context = &getContext();
@@ -1539,29 +1610,42 @@ void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
     if (!use.getOnly())
       importedWholeModules.insert(use.getModule());
   }
+  ModuleBindings visible;
+  collectUseBindings(sourceScope.getUses(), visible);
+  Candidates candidates = getCandidates(visible);
+  // A debugger treats the name of an imported declaration as a symbol of its
+  // own, and silently picks one of several. An unnamed declaration of each
+  // candidate lets it report the ambiguity instead.
+  auto isAmbiguous = [&](mlir::StringAttr local) {
+    auto it = candidates.find(local);
+    return it != candidates.end() && it->second.size() > 1;
+  };
 
+  // The objects that the statements name, under their local names.
+  llvm::DenseSet<std::pair<ObjectKey, mlir::StringAttr>> stated;
   for (auto &[module, uses] : usesByModule) {
     auto whole =
         llvm::find_if(uses, [](fir::UseAttr use) { return !use.getOnly(); });
     const bool importsWholeModule = whole != uses.end();
-    llvm::DenseSet<mlir::StringAttr> renamedUseNames;
-    llvm::DenseSet<mlir::StringAttr> renameLabels;
+    llvm::DenseSet<std::pair<mlir::Attribute, mlir::Attribute>> renameLabels;
     llvm::SmallVector<mlir::LLVM::DINodeAttr> renames, declarations;
-    auto addDeclaration = [&](fir::UseAttr use, fir::UseEntityAttr entity,
-                              mlir::StringAttr local, bool isRename) {
+    auto addDeclaration = [&](fir::UseAttr use, fir::UseEntityAttr entity) {
       auto iter = moduleVariables.find(
           {use.getEntityModule(entity), use.getEntityName(entity)});
       if (iter == moduleVariables.end())
         return;
       const auto &variable = iter->second;
-      if (variable.storage)
-        globalToGlobalExprsMap[variable.storage].insert(variable.expression);
       auto gv = variable.expression.getVar();
+      mlir::StringAttr local = entity.getLocalName();
       // A debugger uses the children of the whole-module import to hide its
       // renamed members. Each imported module needs its own rename list.
-      bool scopedRename = isRename && importsWholeModule;
-      if (scopedRename ? !renameLabels.insert(local).second
-                       : !imports.declarations.insert({gv, local}).second)
+      bool scopedRename = entity.getName() && importsWholeModule;
+      if (local != gv.getName() && !scopedRename && isAmbiguous(local))
+        return;
+      if (variable.storage)
+        globalToGlobalExprsMap[variable.storage].insert(variable.expression);
+      auto &seen = scopedRename ? renameLabels : imports.declarations;
+      if (!seen.insert({gv, local}).second)
         return;
       if (local == gv.getName())
         local = {};
@@ -1574,10 +1658,9 @@ void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
 
     for (fir::UseAttr use : uses)
       for (fir::UseEntityAttr entity : use.getEntities()) {
-        if (entity.getName())
-          renamedUseNames.insert(entity.getUseName());
-        addDeclaration(use, entity, entity.getLocalName(),
-                       /*isRename=*/bool(entity.getName()));
+        stated.insert({{use.getEntityModule(entity), use.getEntityName(entity)},
+                       entity.getLocalName()});
+        addDeclaration(use, entity);
       }
 
     if (importsWholeModule) {
@@ -1587,48 +1670,94 @@ void AddDebugInfoPass::addUseImports(fir::ScopeAttr sourceScope,
           context, llvm::dwarf::DW_TAG_imported_module, diScope,
           getOrCreateModuleAttr(module.str(), fileAttr, cuAttr), importFile,
           importLine, /*name=*/nullptr, renames));
-      // GDB searches enclosing declarations before an imported module. Emit
-      // individual bindings in nested scopes and for re-exported names.
-      for (fir::UseEntityAttr entity : getModuleBindings(module))
-        if ((isNestedScope || entity.getModule()) &&
-            !renamedUseNames.contains(entity.getLocalName()))
-          addDeclaration(*whole, entity, entity.getLocalName(),
-                         /*isRename=*/false);
-      // When a module defined in this unit re-exports an external module via
-      // an unrestricted USE, unreferenced variables of that external module
-      // are only described in its own object file. Import the external module
-      // so the debugger can still resolve them.
-      llvm::SmallVector<mlir::StringAttr> worklist{module};
-      llvm::DenseSet<mlir::StringAttr> visited{module};
-      while (!worklist.empty()) {
-        mlir::StringAttr cur = worklist.pop_back_val();
-        fir::ScopeAttr curScope = moduleScopes.lookup(cur.getValue());
-        if (!curScope || mlir::isa<mlir::UnknownLoc>(curScope.getLoc()))
-          continue;
-        llvm::MapVector<mlir::StringAttr, llvm::SmallVector<fir::UseAttr>>
-            childUsesByModule;
-        for (fir::UseAttr childUse : curScope.getUses())
-          childUsesByModule[childUse.getModule()].push_back(childUse);
-        for (auto &[childMod, childUses] : childUsesByModule) {
-          if (llvm::all_of(childUses,
-                           [](fir::UseAttr u) { return u.getOnly(); }) ||
-              !visited.insert(childMod).second)
-            continue;
-          worklist.push_back(childMod);
-          fir::ScopeAttr childScope = moduleScopes.lookup(childMod.getValue());
-          if ((childScope &&
-               !mlir::isa<mlir::UnknownLoc>(childScope.getLoc())) ||
-              !importedWholeModules.insert(childMod).second)
-            continue;
-          imports.nodes.push_back(mlir::LLVM::DIImportedEntityAttr::get(
-              context, llvm::dwarf::DW_TAG_imported_module, diScope,
-              getOrCreateModuleAttr(childMod.str(), fileAttr, cuAttr),
-              importFile, importLine, /*name=*/nullptr, /*elements=*/{}));
-        }
-      }
     }
     imports.nodes.append(declarations.begin(), declarations.end());
   }
+  if (importedWholeModules.empty())
+    return;
+
+  // A whole USE of a module that obtains names by whole USEs imports those
+  // modules too: a debugger does not follow the imports of an imported
+  // module. Each import hides the names renamed along the paths to it.
+  llvm::DenseMap<ObjectKey, llvm::SmallVector<mlir::StringAttr, 1>> renamedTo;
+  llvm::DenseSet<ObjectKey> restored;
+  for (fir::UseEntityAttr object : visible.objects) {
+    ObjectKey key{object.getModule(), object.getDeclaredName()
+                                          ? object.getDeclaredName()
+                                          : object.getLocalName()};
+    if (key.second == object.getLocalName())
+      restored.insert(key);
+    else
+      renamedTo[key].push_back(object.getLocalName());
+  }
+  llvm::DenseSet<std::pair<ObjectKey, mlir::StringAttr>> aliased;
+  for (const auto &[imported, import] : visible.modules) {
+    if (importedWholeModules.contains(imported))
+      continue;
+    llvm::SmallVector<mlir::LLVM::DINodeAttr> children;
+    auto file = fir::getFileAttrFromLoc(import.useLoc, fileAttr);
+    for (mlir::StringAttr name : import.excluded) {
+      ObjectKey key{imported, name};
+      // An explicit ONLY item can restore the original name.
+      if (restored.contains(key))
+        continue;
+      // A rename child hides the original name and declares the new one. A
+      // name without a description is not visible through the import anyway.
+      auto it = moduleVariables.find(key);
+      if (it == moduleVariables.end())
+        continue;
+      for (mlir::StringAttr local : renamedTo.lookup(key)) {
+        children.push_back(mlir::LLVM::DIImportedEntityAttr::get(
+            context, llvm::dwarf::DW_TAG_imported_declaration, diScope,
+            it->second.expression.getVar(), file, importLine, local,
+            /*elements=*/{}));
+        aliased.insert({key, local});
+      }
+    }
+    imports.nodes.push_back(mlir::LLVM::DIImportedEntityAttr::get(
+        context, llvm::dwarf::DW_TAG_imported_module, diScope,
+        getOrCreateModuleAttr(imported.str(), fileAttr, cuAttr), file,
+        importLine, /*name=*/{}, children));
+  }
+  // Describe the objects that no import makes visible under their name.
+  auto file = fir::getFileAttrFromLoc(
+      llvm::find_if(sourceScope.getUses(),
+                    [](fir::UseAttr use) { return !use.getOnly(); })
+          ->getLoc(),
+      fileAttr);
+  auto declare = [&](ObjectKey key, mlir::StringAttr local) {
+    auto it = moduleVariables.find(key);
+    if (it == moduleVariables.end())
+      return;
+    const ModuleVariable &variable = it->second;
+    auto gv = variable.expression.getVar();
+    if (local != gv.getName() && isAmbiguous(local))
+      return;
+    if (!imports.declarations.insert({gv, local}).second)
+      return;
+    if (variable.storage)
+      globalToGlobalExprsMap[variable.storage].insert(variable.expression);
+    imports.nodes.push_back(mlir::LLVM::DIImportedEntityAttr::get(
+        context, llvm::dwarf::DW_TAG_imported_declaration, diScope, gv, file,
+        importLine, local == gv.getName() ? mlir::StringAttr{} : local,
+        /*elements=*/{}));
+  };
+  for (fir::UseEntityAttr object : visible.objects) {
+    ObjectKey key{object.getModule(), object.getDeclaredName()
+                                          ? object.getDeclaredName()
+                                          : object.getLocalName()};
+    mlir::StringAttr local = object.getLocalName();
+    if (!visible.isImported(object) && !aliased.contains({key, local}) &&
+        !stated.contains({key, local}))
+      declare(key, local);
+  }
+  // A debugger reports an ambiguous name when the scope declares it more than
+  // once, but it may not find the definition of every candidate elsewhere.
+  for (const auto &[name, keys] : candidates)
+    if (keys.size() > 1)
+      for (ObjectKey key : keys)
+        if (key.second == name)
+          declare(key, name);
 }
 
 // A submodule has access to everything in the submodule directly above it, and
@@ -1655,8 +1784,7 @@ AddDebugInfoPass::buildSubmoduleImports(
   mlir::MLIRContext *context = &getContext();
   llvm::SmallVector<mlir::LLVM::DINodeAttr> imports;
   for (fir::ScopeAttr moduleScope : moduleScopes) {
-    if (!moduleScope.getParent() ||
-        mlir::isa<mlir::UnknownLoc>(moduleScope.getLoc()))
+    if (!moduleScope.getParent())
       continue;
     mlir::Location loc = moduleScope.getLoc();
     imports.push_back(mlir::LLVM::DIImportedEntityAttr::get(

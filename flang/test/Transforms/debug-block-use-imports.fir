@@ -59,15 +59,15 @@ module {
 // CHECK-DAG: #[[LB2:.*]] = #llvm.di_lexical_block<scope = #[[LB1]], file = #{{.*}}, line = 8, column = 5>
 // CHECK-DAG: #[[A:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "a", linkageName = "_QMm2Ea"{{.*}}>
 // CHECK-DAG: #[[B:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "b", linkageName = "_QMm2Eb"{{.*}}>
-// CHECK-DAG: #[[V:.*]] = #llvm.di_global_variable<scope = #{{.*}}, name = "v", linkageName = "_QMm1Ev"{{.*}}>
+// CHECK-DAG: #llvm.di_global_variable<scope = #{{.*}}, name = "v", linkageName = "_QMm1Ev"{{.*}}>
 // CHECK-DAG: #[[IMP_S:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[SELF]], entity = #[[M1]], file = #{{.*}}>
 // CHECK-DAG: #[[IMP_A:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB1]], entity = #[[A]], file = #{{.*}}>
+// The renamed variable is imported under its local name.
 // CHECK-DAG: #[[IMP_C:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB1]], entity = #[[B]], file = #{{.*}}, name = "c">
-// The nested whole module import also imports the variables of m1 one by one,
-// so that they hide what the outer scopes import.
+// The nested whole module import needs no declaration of v: no outer scope
+// gives the name another meaning.
 // CHECK-DAG: #[[IMP_M1:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[LB2]], entity = #[[M1]], file = #{{.*}}>
-// CHECK-DAG: #[[IMP_V:.*]] = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB2]], entity = #[[V]], file = #{{.*}}>
-// CHECK-DAG: #[[SP:.*]] = #llvm.di_subprogram<recId = distinct{{\[}}[[REC]]{{\]}}<>, {{.*}}name = "s"{{.*}}retainedNodes = [#[[IMP_S]], #[[IMP_A]], #[[IMP_C]], #[[IMP_M1]], #[[IMP_V]]]>
+// CHECK-DAG: #[[SP:.*]] = #llvm.di_subprogram<recId = distinct{{\[}}[[REC]]{{\]}}<>, {{.*}}name = "s"{{.*}}retainedNodes = [#[[IMP_S]], #[[IMP_A]], #[[IMP_C]], #[[IMP_M1]]]>
 // CHECK-DAG: #llvm.di_local_variable<scope = #[[SP]], name = "n", {{.*}}line = 3{{.*}}>
 // CHECK-DAG: #llvm.di_local_variable<scope = #[[LB1]], name = "n", {{.*}}line = 6{{.*}}>
 // CHECK-DAG: #[[L10:.*]] = loc("t.f90":10:7)

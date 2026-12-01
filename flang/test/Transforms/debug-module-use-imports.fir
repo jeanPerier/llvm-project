@@ -1,7 +1,7 @@
 // RUN: fir-opt --split-input-file --add-debug-info --mlir-print-debuginfo %s | FileCheck %s
 
-// AddDebugInfo imports the re-exports of the module into the
-// subprogram that uses it. Each re-export refers to the defining module.
+// AddDebugInfo imports the re-exports of the module into the subprogram that
+// uses it. A whole-module re-export imports the defining module too.
 
 module {
   fir.global @_QMchildEx : i32 {
@@ -26,11 +26,12 @@ module {
 // CHECK-DAG: #[[MOD_CHILD:.+]] = #llvm.di_module<{{.*}}name = "child"{{.*}}>
 // CHECK-DAG: #[[MOD_PARENT:.+]] = #llvm.di_module<{{.*}}name = "parent"{{.*}}>
 
-// The re-exported variable and the module import are at the USE statement of the subprogram.
+// Both module imports are at the USE statement of the subprogram.
 // CHECK-DAG: #[[SP_REC:.+]] = #llvm.di_subprogram<recId = distinct[[[RECID:[0-9]+]]]<>, isRecSelf = true{{.*}}name = "main_use"
-// CHECK-DAG: #[[X:.+]] = #llvm.di_global_variable<scope = #[[MOD_CHILD]], name = "x"{{.*}}>
-// CHECK-DAG: #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[SP_REC]], entity = #[[X]], file = #{{.*}}>
+// CHECK-DAG: #llvm.di_global_variable<scope = #[[MOD_CHILD]], name = "x"{{.*}}>
+// CHECK-DAG: #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[SP_REC]], entity = #[[MOD_CHILD]], file = #{{.*}}>
 // CHECK-DAG: #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[SP_REC]], entity = #[[MOD_PARENT]], file = #{{.*}}>
+// CHECK-NOT: DW_TAG_imported_declaration
 // CHECK-DAG: #llvm.di_subprogram<recId = distinct[[[RECID]]]<>{{.*}}name = "main_use"{{.*}}retainedNodes = {{.+}}>
 
 // -----

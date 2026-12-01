@@ -80,10 +80,12 @@ static fir::UseAttr genUseAttr(mlir::MLIRContext *context,
   llvm::SmallVector<fir::UseEntityAttr> entities;
   auto addEntity = [&](const Fortran::parser::Name &localName,
                        const Fortran::parser::Name &useName) {
-    if (!localName.symbol)
+    if (!localName.symbol || !useName.symbol)
       return;
+    // The local name can be ambiguous. The use-name still identifies the
+    // particular object imported by this statement.
     const Fortran::semantics::Symbol &ultimate =
-        getDebugDataSymbol(localName.symbol->GetUltimate());
+        getDebugDataSymbol(useName.symbol->GetUltimate());
     if (const Fortran::semantics::Symbol *module =
             getModuleOfDataObject(ultimate))
       entities.push_back(
@@ -295,8 +297,17 @@ ScopeConverter::genModuleScope(const Fortran::semantics::Scope &scope,
     if (const Fortran::semantics::Scope *parentScope = details->parent())
       parent = getModuleScope(*parentScope);
   // Describe the modules that declare the objects this one obtains by use
-  // association, so that their storage describes them too.
+  // association, so that their storage describes them too. An ambiguous name
+  // stands for an object of each candidate module.
   for (const auto &[name, sym] : scope) {
+    if (const auto *ambiguous =
+            sym->detailsIf<Fortran::semantics::UseErrorDetails>())
+      for (const auto &occurrence : ambiguous->occurrences()) {
+        const auto &target =
+            getDebugDataSymbol(occurrence.second->GetUltimate());
+        if (getModuleOfDataObject(target))
+          getModuleScope(target.owner());
+      }
     const auto &ultimate = getDebugDataSymbol(sym->GetUltimate());
     if (&ultimate.owner() != &scope && getModuleOfDataObject(ultimate))
       getModuleScope(ultimate.owner());

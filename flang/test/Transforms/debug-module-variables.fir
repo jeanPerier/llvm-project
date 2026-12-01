@@ -17,7 +17,7 @@
 // end module
 //
 // subroutine s()
-//   use m, only: x, a, e2
+//   use m, only: x, a, b, e2
 //   block
 //     use m
 //   end block
@@ -69,7 +69,7 @@ module {
 
 #m = #fir.scope<module "m", loc(unknown)>
 #d = #fir.scope<module "d", loc("d.f90":1:1)>
-#s = #fir.scope<procedure "s", uses = [#fir.use<"m", only [<"x">, <"a">, <"e2">], loc("t.f90":2:3)>], loc("t.f90":1:1)>
+#s = #fir.scope<procedure "s", uses = [#fir.use<"m", only [<"x">, <"a">, <"b">, <"e2">], loc("t.f90":2:3)>], loc("t.f90":1:1)>
 #b = #fir.scope<construct, parent = #s, uses = [#fir.use<"m", loc("t.f90":4:5)>], loc("t.f90":3:3)>
 #loc_r = loc("d.f90":2:11)
 #loc_dblk = loc("d.f90":4:3)
@@ -92,11 +92,12 @@ module {
 // The debug source names survive a rename. Linkage names come from the live globals.
 // CHECK-DAG: #[[M:.*]] = #llvm.di_module<name = "m", isDecl = true>
 // CHECK-DAG: #[[X:.*]] = #llvm.di_global_variable<scope = #[[M]], name = "x", linkageName = "renamed_bound"{{.*}}>
-// CHECK-DAG: #[[Z:.*]] = #llvm.di_global_variable<scope = #[[M]], name = "z", linkageName = "renamed_array"{{.*}}>
 // CHECK-DAG: #[[X_LOC]] = loc(fused<[#[[X_EXPR:.*]]]>
 // CHECK-DAG: #[[X_EXPR]] = #llvm.di_global_variable_expression<var = #[[X]]>
-// No code refers to the storage of z, defined elsewhere, so z has no address.
-// Its global keeps its location, checked with that of the EQUIVALENCE below.
+// Nothing in this unit names z, defined elsewhere, so only the unit that
+// defines it describes it. Its global keeps its location, checked with that of
+// the EQUIVALENCE below.
+// STORAGE-NOT: linkageName = "renamed_array"
 
 // The variables of a COMMON block of a module are in it, in the module, at
 // their offsets into the global of the COMMON block. The module is defined
@@ -116,15 +117,13 @@ module {
 // STORAGE-NOT: name = "e{{[12]}}"
 // CHECK-DAG: #[[M_LOC]] = loc("t.f90":2:3)
 
-// A USE statement imports the variables, and a USE of the whole module in a
-// nested scope imports them one by one.
+// A USE statement imports the variables it names, and a USE of the whole
+// module in a nested scope imports the module. No outer scope gives another
+// meaning to the names of the module.
 // CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[SP:di_subprogram[0-9]*]], entity = #[[X]], file = #{{.*}}>
 // CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[SP]], entity = #[[A]], file = #{{.*}}>
+// CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[SP]], entity = #[[B]], file = #{{.*}}>
 // CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_module, scope = #[[LB:di_lexical_block[0-9]*]], entity = #[[M]], file = #{{.*}}>
-// CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB]], entity = #[[X]], file = #{{.*}}>
-// CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB]], entity = #[[Z]], file = #{{.*}}>
-// CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB]], entity = #[[A]], file = #{{.*}}>
-// CHECK-DAG: #di_imported_entity{{.*}} = #llvm.di_imported_entity<tag = DW_TAG_imported_declaration, scope = #[[LB]], entity = #[[B]], file = #{{.*}}>
 
 // The variables of a module defined here are described whether they are used
 // or not, with the lower bounds that their FIR types do not have.
