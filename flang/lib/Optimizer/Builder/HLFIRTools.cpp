@@ -1695,8 +1695,9 @@ std::pair<hlfir::Entity, bool> hlfir::computeEvaluateOpInNewTemp(
     hlfir::EvaluateInMemoryOp evalInMem, mlir::Value shape,
     mlir::ValueRange typeParams) {
   llvm::StringRef tmpName{".tmp.expr_result"};
-  llvm::SmallVector<mlir::Value> extents =
-      hlfir::getIndexExtents(loc, builder, shape);
+  llvm::SmallVector<mlir::Value> extents;
+  if (shape)
+    extents = hlfir::getIndexExtents(loc, builder, shape);
   mlir::Type baseType =
       hlfir::getFortranElementOrSequenceType(evalInMem.getType());
   bool heapAllocated = fir::hasDynamicSize(baseType);

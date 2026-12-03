@@ -669,6 +669,10 @@ tryUsingAssignLhsDirectly(hlfir::EvaluateInMemoryOp evalInMem,
     return mlir::failure();
 
   hlfir::Entity lhs{assign.getLhs()};
+  hlfir::Entity rhs{evalInMem.getResult()};
+  // A scalar may be assigned to an array (broadcast).
+  if (lhs.getRank() != rhs.getRank())
+    return mlir::failure();
   // EvaluateInMemoryOp memory is contiguous, so in general, it can only be
   // replace by the LHS if the LHS is contiguous.
   if (!lhs.isSimplyContiguous())
@@ -676,8 +680,14 @@ tryUsingAssignLhsDirectly(hlfir::EvaluateInMemoryOp evalInMem,
   // Character assignment may involves truncation/padding, so the LHS
   // cannot be used to evaluate RHS in place without proving the LHS and
   // RHS lengths are the same.
-  if (lhs.isCharacter())
-    return mlir::failure();
+  if (lhs.isCharacter()) {
+    std::optional<std::int64_t> lhsLen = hlfir::getCharLengthIfConst(lhs);
+    auto rhsCharType =
+        mlir::cast<fir::CharacterType>(rhs.getFortranElementType());
+    if (!lhsLen || !rhsCharType.hasConstantLen() ||
+        *lhsLen != rhsCharType.getLen())
+      return mlir::failure();
+  }
   // The region must not read or write the LHS.
   // Note that getModRef is used instead of mlir::MemoryEffects because
   // EvaluateInMemoryOp is typically expected to hold fir.calls and that
