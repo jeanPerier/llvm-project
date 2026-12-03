@@ -1,4 +1,4 @@
-! RUN: %flang_fc1 -triple x86_64-unknown-linux-gnu -emit-hlfir %s -o - | FileCheck %s
+! RUN: %flang_fc1 -mllvm -use-hlfir-intrinsic-ops=false -triple x86_64-unknown-linux-gnu -emit-hlfir %s -o - | FileCheck %s
 ! REQUIRES: x86-registered-target
 
 ! Regression test for https://github.com/llvm/llvm-project/pull/220377
