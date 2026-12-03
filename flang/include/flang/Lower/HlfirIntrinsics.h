@@ -98,6 +98,14 @@ struct PreparedActualArgument {
            std::get<hlfir::Entity>(actual).isArray();
   }
 
+  bool isPolymorphic() const {
+    if (auto *actualEntity = std::get_if<hlfir::Entity>(&actual))
+      return actualEntity->isPolymorphic();
+    hlfir::ElementalAddrOp elementalAddr =
+        std::get<hlfir::ElementalAddrOp>(actual);
+    return hlfir::isPolymorphicType(elementalAddr.getElementEntity().getType());
+  }
+
   mlir::Value genShape(mlir::Location loc, fir::FirOpBuilder &builder) {
     if (auto *actualEntity = std::get_if<hlfir::Entity>(&actual))
       return hlfir::genShape(loc, builder, *actualEntity);

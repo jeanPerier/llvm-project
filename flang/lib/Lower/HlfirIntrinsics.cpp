@@ -209,6 +209,17 @@ protected:
             mlir::Type stmtResultType) override;
 };
 
+class HlfirTransferLowering : public HlfirTransformationalIntrinsic {
+public:
+  using HlfirTransformationalIntrinsic::HlfirTransformationalIntrinsic;
+
+protected:
+  mlir::Value
+  lowerImpl(const Fortran::lower::PreparedActualArguments &loweredActuals,
+            const fir::IntrinsicArgumentLoweringRules *argLowering,
+            mlir::Type stmtResultType) override;
+};
+
 class HlfirIndexLowering : public HlfirTransformationalIntrinsic {
 public:
   using HlfirTransformationalIntrinsic::HlfirTransformationalIntrinsic;
@@ -566,6 +577,48 @@ mlir::Value HlfirReshapeLowering::lowerImpl(
                                     operands[2], operands[3]);
 }
 
+mlir::Value HlfirTransferLowering::lowerImpl(
+    const Fortran::lower::PreparedActualArguments &loweredActuals,
+    const fir::IntrinsicArgumentLoweringRules *argLowering,
+    mlir::Type stmtResultType) {
+  auto operands = getOperandVector(loweredActuals, argLowering);
+  assert(operands.size() >= 2);
+  mlir::Value source = operands[0];
+  mlir::Value mold = operands[1];
+  mlir::Value size = operands.size() > 2 ? operands[2] : mlir::Value{};
+  if (size)
+    size = hlfir::loadTrivialScalar(loc, builder, hlfir::Entity{size});
+
+  mlir::Type elementType = hlfir::getFortranElementType(stmtResultType);
+  if (auto resCharType = mlir::dyn_cast<fir::CharacterType>(elementType))
+    if (!resCharType.hasConstantLen()) {
+      // The FunctionRef expression might have imprecise character
+      // type at this point, and we can improve it by propagating
+      // the constant length from MOLD.
+      auto moldCharType = mlir::dyn_cast<fir::CharacterType>(
+          hlfir::getFortranElementType(mold.getType()));
+      if (moldCharType && moldCharType.hasConstantLen())
+        elementType = moldCharType;
+    }
+  // A logical MOLD computed as i1 is given the type of the result: only its
+  // type matters.
+  if (mold.getType().isInteger(1))
+    mold = builder.createConvert(loc, elementType, mold);
+  mlir::Type resultType;
+  if (auto array = mlir::dyn_cast<fir::SequenceType>(
+          hlfir::getFortranElementOrSequenceType(stmtResultType)))
+    resultType = hlfir::ExprType::get(builder.getContext(),
+                                      hlfir::ExprType::Shape{array.getShape()},
+                                      elementType, /*polymorphic=*/false);
+  else if (fir::isa_trivial(elementType))
+    resultType = elementType;
+  else
+    resultType = hlfir::ExprType::get(builder.getContext(),
+                                      hlfir::ExprType::Shape{}, elementType,
+                                      /*polymorphic=*/false);
+  return createOp<hlfir::TransferOp>(resultType, source, mold, size);
+}
+
 mlir::Value HlfirIndexLowering::lowerImpl(
     const Fortran::lower::PreparedActualArguments &loweredActuals,
     const fir::IntrinsicArgumentLoweringRules *argLowering,
@@ -652,6 +705,20 @@ std::optional<hlfir::EntityWithAttributes> Fortran::lower::lowerHlfirIntrinsic(
   if (name == "index")
     return HlfirIndexLowering{builder, loc}.lower(loweredActuals, argLowering,
                                                   stmtResultType);
+  if (name == "transfer") {
+    // Polymorphic TRANSFER arguments, and logical SOURCE values computed as i1
+    // whose storage kind is not known here, are left to the intrinsic library.
+    std::optional<Fortran::lower::PreparedActualArgument> source =
+        loweredActuals[0];
+    if (!fir::isPolymorphicType(stmtResultType) &&
+        llvm::none_of(loweredActuals,
+                      [](const auto &actual) {
+                        return actual && actual->isPolymorphic();
+                      }) &&
+        !(source && source->getFortranElementType().isInteger(1)))
+      return HlfirTransferLowering{builder, loc}.lower(
+          loweredActuals, argLowering, stmtResultType);
+  }
   if (name == "len")
     return HlfirLenLowering{builder, loc}.lower(loweredActuals, argLowering,
                                                 stmtResultType);
